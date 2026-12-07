@@ -1,88 +1,93 @@
 # z486: A 486-Class Pipelined FPGA CPU with Integrated Floating-Point
 
-z486 is an 80486-class pipelined CPU core written in SystemVerilog. It combines
-a fast frontend and hardwired implementations of common instructions with a
-microcoded control engine for complex x86 behavior. The core also integrates
-experimental, incomplete x87 floating-point support sufficient to run DOS
-Quake.
+z486 is an 80486-class pipelined CPU core written in SystemVerilog, targeting
+high 486-class performance on mid-sized FPGAs while supporting full protected
+mode, paging, virtual-8086 mode, segmentation, and integrated x87
+floating-point execution sufficient to run DOS, Windows 3.11, Windows 95,
+DOOM, and Quake.
 
-The design targets useful 486-class performance on mid-sized FPGAs while
-retaining protected mode, paging, segmentation, and the complex architectural
-behavior inherited from z386.
+This repository contains the CPU RTL, its clean-room microcode sources and ROM
+generator, and its verification and timing suite. To run z486 as a complete PC
+on MiSTer, use [z486_MiSTer](https://github.com/nand2mario/z486_MiSTer).
 
-This repository contains the CPU RTL and its verification environment. To run
-z486 as a complete PC on MiSTer, use
-[z486_MiSTer](https://github.com/nand2mario/z486_MiSTer).
+## Branches
 
-## Design
+This repository maintains two branches:
 
-The frontend decodes instruction structure and literals through D1 and D2
-stages. From D2, instructions enter one of two control paths:
+* **`main` (unified micro-op architecture, current):** Replaces the original
+  80386 microcode ROM and dual-path hardwired/microcode split with a single
+  clean-room 80-bit horizontal micro-op ISA (`microcode/`), a 512-entry BTB,
+  4-entry return-stack buffer, 2-line loop cache, 1-free-prefix / `0F`
+  frontend, single-cycle 32-bit barrel shifts/rotates, fused memory/RMW/stack
+  micro-ops, and direct x87 dispatch. All microcode sources and generated ROM
+  tables on `main` are original clean-room code under the Apache License 2.0.
+* **`1.x` (legacy 386-ROM architecture, frozen):** Preserves the earlier
+  z486 design (through release `20261025`) built around the extracted Intel
+  80386 microcode ROM (`ucode_base.hex`) paired with hardwired common-instruction
+  fast paths.
 
-* Hardwired control executes common data movement, arithmetic, stack, branch,
-  and memory operations as short sequences of hardware steps.
-* The microsequencer executes complex instructions and architectural corner
-  cases through the existing microcoded datapath.
+## Design (`main`)
 
-Both paths share the address, integer data, memory, protection, interrupt, and
-floating-point units. Separate configurable instruction and data caches connect
-the CPU to the external memory interface. The microcode-driven x87 unit shares
-arithmetic hardware across operations to keep its FPGA area manageable.
+Every x86 instruction flows through a single unified pipeline:
 
-![z486 architecture](docs/architecture.svg)
-
-The code is roughly organized following the i486 block diagram in US Patent
-5,134,693, Fig. 1. The redrawing below labels each unit with the z486 sources
-that implement it.
-
-![z486 sources on the i486 block diagram](docs/block_diagram.svg)
+* **Prefetch & branch prediction (`z486_btb_pf.sv`):** 32-byte prefetch buffer
+  fed by the L1 instruction cache, backed by a 512-entry direct-mapped BTB,
+  4-entry RSB, and 2-line loop cache.
+* **Decode (`z486_decoder.sv`):** Decodes opcodes, one free prefix or `0F`
+  escape, ModR/M, SIB, displacement, and immediates, dispatching into the
+  unified 80-bit micro-op ROM (`z486_roms.sv`, generated from `microcode/src/*.asm`).
+* **Unified execution (`z486.sv`, `z486_eu2_sidecar.sv`, `z486_eu3_x87.sv`):**
+  Single-cycle ALU, single-cycle 32-bit shifts/rotates, fused memory loads,
+  RMW, stack, and string micro-ops, DSP-backed multiply/divide sidecar, and
+  direct x87 floating-point dispatch with integer/FPU overlap.
+* **Memory & protection (`z486_mmu_arb.sv`, `z486_prot_pm.sv`, `memory.sv`,
+  `l1_cache.sv`, `l1_icache.sv`, `paging_tlb.sv`, `paging_walker.sv`):**
+  Separate VIPT L1 data cache and L1 instruction cache with write-through store
+  buffer, TLB + hardware page walker, and full IA-32 segmentation/protection.
+* **Hardware debug tap:** Optional read-only state/event tap (`ENABLE_HW_DEBUG`)
+  for live on-board inspection, trace capture, and single-stepping.
 
 ## Performance
 
-The following are performance numbers for the first version of z486 (August 2026). Later
-versions are substantially faster. For example, Dhrystone CPI of the October version is
-2.0 instead of 2.8.
+### DE10-Nano at 85 MHz (`z486_MiSTer`, release `20261207`)
 
-### Dhrystone 2.1
+Board-measured DOS benchmarks comparing the `20261025` (`1.x` 386-ROM core)
+and `20261207` (`main` unified micro-op core) builds at 85 MHz on DE10-Nano:
 
-z486 delivers 70% more Dhrystone performance per MHz than ao486 and 47% more
-than z386, as measured by DMIPS/MHz.
-
-| Core | DMIPS/MHz | CPI | Cyclone V ALMs |
+| Benchmark | `1.x` (`20261025`, 85 MHz) | `main` (`20261207`, 85 MHz) | Gain |
 | --- | ---: | ---: | ---: |
-| z386 | 0.225 | 4.101 | 15,545 |
-| ao486 | 0.194 | 4.556 | 15,190 |
-| **z486** | **0.330** | **2.800** | **21,906** |
+| 3DBench 1.0c (FPS) | 60.8 | **73.7** | +21.2% |
+| PC Player Benchmark (FPS) | 16.5 | **18.7** | +13.3% |
+| DOOM timedemo, high detail (FPS) | 35.0 | **38.5** | +10.0% |
+| Quake 1.06 timedemo (FPS) | 8.4 | **9.5** | +13.1% |
+| Norton SysInfo 7.0 CPU | 161.6 | **252.0** | +55.9% |
 
-All cores execute the same i386 binary. z386 and z486 use matched 8 KB
-instruction and 8 KB data caches; ao486 uses its native cache. Area figures are
-standalone seed-1 fits on the same DE10-Nano Cyclone V with identical Quartus
-settings. z486 includes x87; without it, z486 uses 16,329 ALMs, 5.0% more than
-z386. ao486 counts retirement at a different pipeline boundary, so its CPI is
-less directly comparable.
+### Simulation (Dhrystone 2.1 & microbenchmarks)
 
-### DOOM
-
-At 85 MHz in z486_MiSTer, z486 runs the maximum-detail Doom timedemo at 29.1
-FPS: 39% faster than ao486 at 90 MHz and 27% faster than z386 v0.4 at 85 MHz.
-
-![Board-measured Doom and 3DBench performance](docs/dos_performance.svg)
-
-These are board measurements using each core's native release configuration:
-85 MHz for z386 and z486, and 90 MHz for ao486. The z386 v0.4 result uses its
-release 16 KB instruction and 16 KB data caches, whereas the Dhrystone
-comparison above uses matched 8 KB + 8 KB configurations for z386 and z486.
+* **Dhrystone 2.1 (`gcc -O2`, 200 iterations):** `1.804 CPI` (down from
+  `2.800 CPI` in the initial August 2026 release and `2.0 CPI` in October 2026).
+* **65-kernel microbenchmark suite (`make -C tests timing`):** `0.87x` cycles
+  vs. Intel486 DX geometric mean across integer, memory, branch, hazard, x87,
+  DOOM, and Quake kernels (`1.01x` on x87 kernels).
 
 ## Technical report
 
 The [z486 technical report](https://nand2mario.github.io/posts/2026/z486/)
-describes the i486 pipeline concepts behind the design, z486's D1/D2 frontend,
-hardwired common instructions, integrated floating-point unit, and performance
-evaluation.
+covers the original 1.x z486 pipeline design and early evaluation.
+
+## Microcode & ROM generation
+
+The symbolic microcode sources live in `microcode/src/` (documented in
+`microcode/MANUAL.md`). After editing any microcode source or ISA definition,
+regenerate the SystemVerilog headers and `.hex`/`.mif` ROM images with:
+
+```bash
+python3 scripts/sync_roms.py
+```
 
 ## Build and test
 
-The regression tests use Verilator and Python:
+The regression and timing suites use Verilator, NASM, and Python:
 
 ```bash
 cd tests
@@ -90,23 +95,27 @@ make test-simple
 make test-protected
 make test-l1-cache
 make test-l1-icache
+make test-shared-mailbox
+make test-memory-order
 make test-x87-core
 make test-x87-integration
+make timing
+make dhrystone
 ```
 
-Additional targets cover Dhrystone, Berkeley TestFloat, the broader
-`test386.py` suite, and external real- and protected-mode single-step reference
-datasets. Run `make help` in `tests` for the current target list.
+Additional targets cover Berkeley TestFloat, `test386.py`, and external real-
+and protected-mode single-step reference datasets. Run `make help` in `tests`
+for the full target list.
 
 ## Related projects
 
-The [z386](https://github.com/nand2mario/z386) repository contains the
-80386-faithful predecessor.
+* [z486_MiSTer](https://github.com/nand2mario/z486_MiSTer) — complete MiSTer PC core built around z486.
+* [z386](https://github.com/nand2mario/z386) — 80386-faithful predecessor.
 
 ## Credits
 
-z486 was written by nand2mario and developed from z386. The underlying 80386
-work builds on Intel microcode disassembly and silicon reverse-engineering by
+z486 was written by nand2mario and evolved from z386. Earlier `1.x` work built
+on 80386 microcode disassembly and silicon reverse-engineering by
 [reenigne](https://www.reenigne.org/blog/),
 [gloriouscow](https://github.com/dbalsom),
 [smartest blob](https://github.com/a-mcego), and
@@ -114,7 +123,7 @@ work builds on Intel microcode disassembly and silicon reverse-engineering by
 
 ## License
 
-Copyright 2026 nand2mario. The SystemVerilog, Python, and Markdown files
-(`*.sv`, `*.svh`, `*.py`, and `*.md`) are licensed under the
-[Apache License 2.0](LICENSE). See [License Scope](LICENSE-SCOPE.md) for
-details. The recovered microcode image is not covered by this license.
+Copyright 2026 nand2mario. All original source files on `main` (SystemVerilog,
+microcode sources and generated ROM tables, Python tools, and Markdown
+documentation) are licensed under the [Apache License 2.0](LICENSE). See
+[License Scope](LICENSE-SCOPE.md) for details.
