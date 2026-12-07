@@ -16,17 +16,13 @@ This repository maintains two branches:
 
 * **`main` (unified micro-op architecture, current):** Replaces the original
   80386 microcode ROM and dual-path hardwired/microcode split with a single
-  clean-room 80-bit horizontal micro-op ISA (`microcode/`), a 512-entry BTB,
-  4-entry return-stack buffer, 2-line loop cache, 1-free-prefix / `0F`
-  frontend, single-cycle 32-bit barrel shifts/rotates, fused memory/RMW/stack
-  micro-ops, and direct x87 dispatch. All microcode sources and generated ROM
-  tables on `main` are original clean-room code under the Apache License 2.0.
+  open-source 80-bit horizontal micro-op ISA (`microcode/`), along with other improvements.
 * **`1.x` (legacy 386-ROM architecture, frozen):** Preserves the earlier
   z486 design (through release `20261025`) built around the extracted Intel
   80386 microcode ROM (`ucode_base.hex`) paired with hardwired common-instruction
   fast paths.
 
-## Design (`main`)
+## Design
 
 Every x86 instruction flows through a single unified pipeline:
 
@@ -51,16 +47,30 @@ Every x86 instruction flows through a single unified pipeline:
 
 ### DE10-Nano at 85 MHz (`z486_MiSTer`, release `20261207`)
 
-Board-measured DOS benchmarks comparing the `20261025` (`1.x` 386-ROM core)
-and `20261207` (`main` unified micro-op core) builds at 85 MHz on DE10-Nano:
+Board-measured DOS benchmarks on DE10-Nano compared against `1.x`, `ao486`,
+and real 1990s VLB/PCI PCs (medians from [Phil's Ultimate VGA Benchmark Database](https://www.philscomputerlab.com/phils-ultimate-vga-benchmark-database-project.html)):
 
-| Benchmark | `1.x` (`20261025`, 85 MHz) | `main` (`20261207`, 85 MHz) | Gain |
-| --- | ---: | ---: | ---: |
-| 3DBench 1.0c (FPS) | 60.8 | **73.7** | +21.2% |
-| PC Player Benchmark (FPS) | 16.5 | **18.7** | +13.3% |
-| DOOM timedemo, high detail (FPS) | 35.0 | **38.5** | +10.0% |
-| Quake 1.06 timedemo (FPS) | 8.4 | **9.5** | +13.1% |
-| Norton SysInfo 7.0 CPU | 161.6 | **252.0** | +55.9% |
+| System | 3DBench (FPS) | PC Player (FPS) | DOOM (FPS) | Quake 1.06 (FPS) | SysInfo 7.0 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Intel 486DX-33 *(VLB/PCI, n=3)* | 26.6 | 6.6 | 15.7 | 3.8 | — |
+| ao486 *(MiSTer, 90 MHz)* | 43.8 | — | 21.0 | — | — |
+| Intel 486DX2-66 *(VLB/PCI, n=13)* | 46.1 | 10.2 | 24.2 | 6.7 | — |
+| z486 `1.x` *(`20261025`, 85 MHz)* | 60.8 | 16.5 | 35.0 | 8.4 | 161.6 |
+| Intel Pentium 60 *(PCI/VLB, n=16)* | 63.0 | 17.1 | 36.1 | 13.4 | — |
+| Intel 486DX4-100 *(VLB/PCI, n=17)* | 65.1 | 17.9 | 36.4 | 9.9 | — |
+| **z486 `main` *(`20261207`, 85 MHz)*** | **73.7** | **18.7** | **38.5** | **9.5** | **252.0** |
+| AMD Am5x86-133 *(VLB/PCI, n=33)* | 79.9 | 20.4 | 45.8 | 12.6 | — |
+| Intel Pentium 100 *(PCI, n=31)* | 91.3 | 27.5 | 54.2 | 23.0 | — |
+
+At 85 MHz, `z486` (`main`) gains **+10% to +56%** over `1.x` (`20261025`),
+outperforms a real 100 MHz Intel 486DX4-100 and 60 MHz Pentium in integer DOS
+benchmarks (3DBench, PC Player, DOOM), and sits between a 486DX4-100 and an
+AMD Am5x86-133 overall (while Pentium's pipelined FPU pulls ahead in Quake).
+
+*Notes: Real-PC rows are medians of VLB/PCI entries in Phil's database
+(`3DBENCH2`, `PCPBENCH /VGAMODE`, `DOOM -timedemo demo3` high detail via
+`74690 / realticks`, `Quake 1.06 timedemo demo1` 320×200). `z486` and `ao486`
+were measured on DE10-Nano (`z486` uses `3DBench 1.0c`; `ao486` has no x87 FPU).*
 
 ### Simulation (Dhrystone 2.1 & microbenchmarks)
 
