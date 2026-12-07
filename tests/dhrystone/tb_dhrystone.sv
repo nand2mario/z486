@@ -8,8 +8,9 @@
 `ifdef Z386_INTERNAL_CACHE
 `define DHRY_INTERNAL_CPU_CACHE
 `endif
-`ifdef Z486_INTERNAL_CACHE
+`ifdef Z486_CURRENT_CORE
 `define DHRY_INTERNAL_CPU_CACHE
+`include "z486_types.svh"
 `endif
 
 module tb_dhrystone;
@@ -67,6 +68,10 @@ module tb_dhrystone;
 `endif
         .clk(clk),
         .reset_n(reset_n),
+`ifdef Z486_CURRENT_CORE
+        .device_mmio_enable(1'b0),
+        .device_mmio_base(32'd0),
+`endif
         .addr(read_addr),
         .be(read_be),
 `ifdef DHRY_INTERNAL_CPU_CACHE
@@ -117,13 +122,25 @@ module tb_dhrystone;
         .dbg_CS_base(),
         .dbg_pe(),
         .dbg_vm()
-    );
-
 `ifdef Z486_CURRENT_CORE
-// The core runs with z486's default (no x87); the profiler guards on this.
-localparam ENABLE_X87 = 0;
-`include "m0_profile.svh"
+        ,
+        .dbg_x87_state(),
+        .hw_dbg_sel(5'd0),
+        .hw_dbg_data(),
+        .hw_dbg_issue_valid(),
+        .hw_dbg_issue_eip(),
+        .hw_dbg_issue_cs(),
+        .hw_dbg_uip(),
+        .hw_dbg_event_valid(),
+        .hw_dbg_event_vector(),
+        .hw_dbg_exc_valid(),
+        .hw_dbg_exc_vector(),
+        .hw_dbg_halted(),
+        .hw_dbg_fetch_valid(),
+        .hw_dbg_fetch_eip(),
+        .triple_fault_reset()
 `endif
+    );
 
     localparam MEM_SIZE = 1 << 19;
     reg [7:0] mem [0:MEM_SIZE-1];
@@ -374,6 +391,7 @@ localparam ENABLE_X87 = 0;
 
     string memfile;
 
+`ifndef Z486_CURRENT_CORE
     function automatic z486_pkg::seg_desc_t build_seg_desc(
         input [31:0] base, input [19:0] limit, input [15:0] flags
     );
@@ -398,6 +416,7 @@ localparam ENABLE_X87 = 0;
 `endif
         return desc;
     endfunction
+`endif
 
     initial begin
         for (int i = 0; i < MEM_SIZE; i++)
@@ -433,6 +452,40 @@ localparam ENABLE_X87 = 0;
         reset_n = 0;
         #10;
 
+`ifdef Z486_CURRENT_CORE
+        @(posedge clk);
+        #1;
+        reset_n = 1;
+        #1;
+
+        dut.CR0 = 32'h8000_0011;
+        dut.CR3 = 32'h0000_0000;
+        dut.gpr[0] = 32'h0;
+        dut.gpr[1] = 32'h0;
+        dut.gpr[2] = 32'h0;
+        dut.gpr[3] = 32'h0;
+        dut.gpr[4] = 32'h0000_FF00;
+        dut.gpr[5] = 32'h0;
+        dut.gpr[6] = 32'h0;
+        dut.gpr[7] = 32'h0;
+        dut.EFLAGS = 32'h0000_0002;
+        dut.EIP = 32'h0;
+        dut.cpl = 2'd0;
+        dut.segs[ZSEG_CS] = '{sel: 16'h0008, base: LINEAR_BASE, limit_raw: SEG_LIMIT, flags: DEFAULT_CODE_FLAGS};
+        dut.segs[ZSEG_DS] = '{sel: 16'h0010, base: LINEAR_BASE, limit_raw: SEG_LIMIT, flags: DEFAULT_DATA_FLAGS};
+        dut.segs[ZSEG_SS] = '{sel: 16'h0018, base: LINEAR_BASE, limit_raw: SEG_LIMIT, flags: DEFAULT_DATA_FLAGS};
+        dut.segs[ZSEG_ES] = '{sel: 16'h0020, base: LINEAR_BASE, limit_raw: SEG_LIMIT, flags: DEFAULT_DATA_FLAGS};
+        dut.segs[ZSEG_FS] = '{sel: 16'h0028, base: LINEAR_BASE, limit_raw: SEG_LIMIT, flags: DEFAULT_DATA_FLAGS};
+        dut.segs[ZSEG_GS] = '{sel: 16'h0030, base: LINEAR_BASE, limit_raw: SEG_LIMIT, flags: DEFAULT_DATA_FLAGS};
+        dut.idtr_base  = 32'h0;
+        dut.idtr_limit = 16'h0FFF;
+        dut.gdtr_base  = 32'h0;
+        dut.gdtr_limit = 16'h0FFF;
+        dut.prefetch_inst.pf_eip = 32'h0;
+        dut.prefetch_inst.d1_eip = 32'h0;
+        dut.prefetch_inst.rd_ptr = {1'b0, LINEAR_BASE[3:0]};
+        dut.prefetch_inst.wr_ptr = {1'b0, LINEAR_BASE[3:0]};
+`else
         force dut.CR0 = 32'h8000_0001;
         force dut.CR3 = 32'h0000_0000;
         force dut.EAX = 32'h0;
@@ -516,6 +569,7 @@ localparam ENABLE_X87 = 0;
         release dut.prefetch_inst.fill_ptr;
 `else
         release dut.prefetch_inst.pf_fetch_addr;
+`endif
 `endif
 
         $display("[TB] CPU reset complete, starting execution");

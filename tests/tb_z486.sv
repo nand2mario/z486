@@ -1,225 +1,166 @@
 `timescale 1ns/1ns
-
-//
-// Testbench for z486 - Single Instruction Test Runner
-// Based on z8086/tests/tb_z8086.sv but adapted for 32-bit
-//
+`include "z486_types.svh"
 
 module tb_z486 #(
     parameter ENABLE_X87 = 0
 );
-    // Segment cache array indices (from z486_pkg)
-    localparam SEG_ES = 0, SEG_CS = 1, SEG_SS = 2, SEG_DS = 3;
-    localparam SEG_FS = 4, SEG_GS = 5, SEG_IDT = 6, SEG_TR = 8, SEG_GDT = 10;
 
-    // Clock and reset
     reg clk = 0;
-    longint start_time;
-    always #5 clk <= ~clk;  // 100 MHz clock
+    always #5 clk <= ~clk;
 
     reg reset_n = 0;
 
-    // Test control
-    int max_cycles;
-    bit stop_after_first = 1'b1;  // Stop when first instruction completes
-    bit stop_on_halt = 1'b0;      // Stop when CPU halts (for single-step tests with HLT)
+    int max_cycles = 30000;
+    bit stop_after_first = 1'b1;
+    bit stop_on_halt = 1'b0;
 
-    // CPU bus interface (32-bit, ready/valid)
-    wire [31:2] addr;       // 4-byte aligned address
-    wire [3:0]  be;         // Byte enables
+    wire [31:2] addr;
+    wire [3:0]  be;
     wire [7:0]  burstcount;
-    wire [31:0] dout;       // Data output from CPU
+    wire [31:0] dout;
     wire        valid, write, io;
-    reg  [31:0] din;        // Data input to CPU
+    reg  [31:0] din;
     reg         ready;
     reg         resp_valid;
     reg         intr = 0;
     reg         nmi = 0;
     wire        inta;
 
-    // Instantiate the z486 CPU
     z486 #(
         .ENABLE_X87(ENABLE_X87),
         .DCACHE_LINE_WRAP(1)
     ) dut (
-        .clk(clk),
-        .reset_n(reset_n),
-        .addr(addr),
-        .be(be),
-        .burstcount(burstcount),
-        .line_read(),
-        .din(din),
-        .line_din(128'd0),
-        .dout(dout),
-        .valid(valid),
-        .write(write),
-        .io(io),
-        .ready(ready),
-        .resp_valid(resp_valid),
-        .line_resp_valid(1'b0),
-        .intr(intr),
-        .nmi(nmi),
-        .inta(inta),
-        .x87_ferr(),
-        .x87_ignne(1'b0),
-        .snoop_addr(32'h0),
-        .snoop_valid(1'b0),
-        .a20_enable(1'b1),
-        .cpu_speed_sel(3'd0),
-        .fast_off_req(1'b0),
-        .cache_off_req(1'b0),
-        .x87_off_req(1'b0),
-        .single_step(1'b1), // Halt after each instruction for single-step tests
-        .dbg_CS(),
-        .dbg_EIP(),
-        .dbg_CS_base(),
-        .dbg_pe(),
-        .dbg_vm(),
-        .dbg_x87_state(),
+        .clk               (clk),
+        .reset_n           (reset_n),
+        .device_mmio_enable(1'b0),
+        .device_mmio_base  (32'd0),
+        .addr              (addr),
+        .be                (be),
+        .burstcount        (burstcount),
+        .line_read         (),
+        .din               (din),
+        .line_din          (128'd0),
+        .dout              (dout),
+        .valid             (valid),
+        .ready             (ready),
+        .write             (write),
+        .io                (io),
+        .resp_valid        (resp_valid),
+        .line_resp_valid   (1'b0),
+        .intr              (intr),
+        .nmi               (nmi),
+        .inta              (inta),
+        .x87_ferr          (),
+        .x87_ignne         (1'b0),
+        .snoop_addr        (32'd0),
+        .snoop_valid       (1'b0),
+        .a20_enable        (1'b1),
+        .cpu_speed_sel     (3'd0),
+        .fast_off_req      (1'b0),
+        .cache_off_req     (1'b0),
+        .x87_off_req       (1'b0),
+        .single_step       (stop_after_first),
+        .dbg_CS            (),
+        .dbg_EIP           (),
+        .dbg_CS_base       (),
+        .dbg_pe            (),
+        .dbg_vm            (),
+        .dbg_x87_state     (),
+        .hw_dbg_sel        (5'd0),
+        .hw_dbg_data       (),
+        .hw_dbg_issue_valid(),
+        .hw_dbg_issue_eip  (),
+        .hw_dbg_issue_cs   (),
+        .hw_dbg_uip        (),
+        .hw_dbg_event_valid(),
+        .hw_dbg_event_vector(),
+        .hw_dbg_exc_valid  (),
+        .hw_dbg_exc_vector (),
+        .hw_dbg_halted     (),
+        .hw_dbg_fetch_valid(),
+        .hw_dbg_fetch_eip  (),
         .triple_fault_reset()
     );
 
-    // Access debug signals
-    wire dbg_first_done = dut.dbg_first_done;
-    wire cpu_halted = dut.halted;
-    wire instruction_boundary = dut.uc_is_rni && dut.uc_active;
-    integer instruction_count = 0;
-
-    // Fault detection: at uc_addr=875, ALU computes SIGMA+9 = fault vector
-    reg fault_detected = 0;
-    integer fault_vector = -1;
-    always @(posedge clk) begin
-        if (reset_n && !dut.stall && dut.uc_addr == 12'h875 && !fault_detected) begin
-            fault_vector = dut.alu_result;  // SIGMA + 9 = vector number
-            fault_detected = 1;
-            $display("RESULT FAULT: vector=%0d", fault_vector);
-        end
-    end
-
-    // 4GB memory model (sparse - only allocate what's used)
-    localparam MEM_SIZE = 1 << 24;  // 16MB for testing (can expand)
+    localparam MEM_SIZE = 1 << 24;
     reg [7:0] mem [0:MEM_SIZE-1];
 
-    // Statistics and control
-    integer fetch_count = 0;
-    reg hlt_fetched = 0;
-    reg pass = 0;
-    integer stop_reads = 0;
-
-    // Optional checks (set via plusargs)
+    integer instruction_count = 0;
+    reg fault_detected = 0;
+    integer fault_vector = -1;
     int ram_addrs [0:1023];
     int ram_cnt = 0;
 
-    reg read_active = 1'b0;
-    reg [31:0] read_base = 32'h0;
-    reg [7:0] read_remaining = 8'd0;
-    reg [7:0] read_index = 8'd0;
-    // A 4-dword read is a cache line: wrapping order from the requested dword.
-    reg read_line = 1'b0;
+    // Memory model with same-cycle ready/valid accept + wrapping 4-dword line reads
+    reg        read_active = 1'b0;
+    reg [31:0] read_base = 32'd0;
+    reg [7:0]  read_remaining = 8'd0;
+    reg [7:0]  read_index = 8'd0;
+    reg        read_line = 1'b0;
 
-    // Memory behavior with same-cycle ready/valid accept when idle.
+    always_comb begin
+        ready = 1'b0;
+        if (valid && !read_active) ready = 1'b1;
+    end
+
     always @(posedge clk) begin
-        ready <= !read_active;
         resp_valid <= 1'b0;
-        din <= 32'h00000000;
+        din        <= 32'd0;
 
-        if (read_active) begin
-            reg [31:0] byte_addr;
-            byte_addr = read_line
-                ? {read_base[31:4], read_base[3:2] + read_index[1:0], 2'b00}
-                : read_base + {22'h0, read_index, 2'b00};
+        if (!reset_n) begin
+            read_active    <= 1'b0;
+            read_remaining <= 8'd0;
+            read_index     <= 8'd0;
+            read_line      <= 1'b0;
+        end else if (read_active) begin
+            logic [31:0] word_addr;
+            if (read_line)
+                word_addr = {read_base[31:4], (read_base[3:2] + read_index[1:0]), 2'b00};
+            else
+                word_addr = read_base + {read_index[5:0], 2'b00};
             resp_valid <= 1'b1;
-            din <= {mem[byte_addr+3], mem[byte_addr+2],
-                    mem[byte_addr+1], mem[byte_addr+0]};
-            $display("TB RESP addr=%08x be=%b din=%08x [%02x %02x %02x %02x]",
-                     byte_addr, be,
-                     {mem[byte_addr+3], mem[byte_addr+2], mem[byte_addr+1], mem[byte_addr+0]},
-                     mem[byte_addr+3], mem[byte_addr+2], mem[byte_addr+1], mem[byte_addr+0]);
-            fetch_count <= fetch_count + 1;
-            read_index <= read_index + 8'd1;
-            read_remaining <= read_remaining - 8'd1;
-            if (read_remaining == 8'd1)
-                read_active <= 1'b0;
-        end
+            if (word_addr < MEM_SIZE - 3)
+                din <= {mem[word_addr+3], mem[word_addr+2], mem[word_addr+1], mem[word_addr]};
+            else
+                din <= 32'hFFFF_FFFF;
 
-        if (valid && ready && !read_active) begin
+            if (read_remaining <= 8'd1) begin
+                read_active    <= 1'b0;
+                read_remaining <= 8'd0;
+                read_index     <= 8'd0;
+                read_line      <= 1'b0;
+            end else begin
+                read_remaining <= read_remaining - 8'd1;
+                read_index     <= read_index + 8'd1;
+            end
+        end else if (valid) begin
+            logic [31:0] byte_addr;
+            logic [7:0]  beats;
+            byte_addr = {addr, 2'b00};
+            beats     = (burstcount == 8'd0) ? 8'd1 : burstcount;
             if (!write) begin
-                // Read
                 if (io) begin
                     resp_valid <= 1'b1;
-                    din <= 32'hFFFFFFFF;  // I/O reads return 0xFF
-                    fetch_count <= fetch_count + 1;
+                    din        <= 32'hFFFF_FFFF;
                 end else begin
-                    reg [31:0] byte_addr;
-                    reg [7:0] burst_len;
-                    byte_addr = {addr, 2'b00};
-                    burst_len = (burstcount == 8'd0) ? 8'd1 : burstcount;
-                    resp_valid <= 1'b1;
-                    din <= {mem[byte_addr+3], mem[byte_addr+2],
-                            mem[byte_addr+1], mem[byte_addr+0]};
-                    ready <= (burst_len <= 8'd1);
-                    read_active <= (burst_len > 8'd1);
-                    read_base <= byte_addr;
-                    read_line <= (burst_len == 8'd4);
-                    read_remaining <= (burst_len > 8'd1) ? (burst_len - 8'd1) : 8'd0;
-                    read_index <= 8'd1;
-
-                    $display("TB RESP addr=%08x be=%b din=%08x [%02x %02x %02x %02x]",
-                             byte_addr, be,
-                             {mem[byte_addr+3], mem[byte_addr+2], mem[byte_addr+1], mem[byte_addr+0]},
-                             mem[byte_addr+3], mem[byte_addr+2], mem[byte_addr+1], mem[byte_addr+0]);
-                    fetch_count <= fetch_count + 1;
+                    read_active    <= 1'b1;
+                    read_base      <= byte_addr;
+                    read_remaining <= beats;
+                    read_index     <= 8'd0;
+                    read_line      <= (beats == 8'd4);
                 end
-            end else begin
-                // Write
-                if (!io) begin
-                    reg [31:0] byte_addr;
-                    byte_addr = {addr, 2'b00};
-
-                    if (be[0]) mem[byte_addr+0] <= dout[7:0];
-                    if (be[1]) mem[byte_addr+1] <= dout[15:8];
-                    if (be[2]) mem[byte_addr+2] <= dout[23:16];
-                    if (be[3]) mem[byte_addr+3] <= dout[31:24];
-
-                    $display("TB WRITE addr=%08x be=%b dout=%08x", byte_addr, be, dout);
-                end else begin
-                    if (addr == 30'h0 && dout == 32'h12345678)
-                        pass <= 1'b1;
-                end
+            end else if (!io && byte_addr < MEM_SIZE - 3) begin
+                if (be[0]) mem[byte_addr+0] <= dout[7:0];
+                if (be[1]) mem[byte_addr+1] <= dout[15:8];
+                if (be[2]) mem[byte_addr+2] <= dout[23:16];
+                if (be[3]) mem[byte_addr+3] <= dout[31:24];
             end
         end
     end
 
-    // Build seg_desc_t from flags (same as tb_protected_mode.sv)
-    // flags[15:12] = type, flags[11] = S, flags[10:9] = DPL, flags[8] = P,
-    // flags[7] = D_B, flags[6] = G, flags[5] = A
-    function automatic z486_pkg::seg_desc_t build_seg_desc(
-        input [31:0] base, input [19:0] limit, input [15:0] flags
-    );
-        z486_pkg::seg_desc_t desc;
-        desc.base       = base;
-        desc.limit      = limit;
-        desc.seg_type   = flags[15:12];
-        desc.S          = flags[11];
-        desc.DPL        = flags[10:9];
-        desc.P          = flags[8];
-        desc.D_B        = flags[7];
-        desc.G          = flags[6];
-        desc.A          = flags[5];
-        return desc;
-    endfunction
-
-    // Extract flags back from seg_desc_t (for readout)
-    function automatic [15:0] extract_seg_flags(input z486_pkg::seg_desc_t desc);
-        extract_seg_flags = {desc.seg_type, desc.S, desc.DPL, desc.P, desc.D_B, desc.G, desc.A, 5'b0};
-    endfunction
-
     task automatic wait_dcache_store_drain();
         int k;
         begin
-            // Single-step result checks read the external RAM model directly.
-            // Posted stores and direct VGA/device writes may retire before
-            // they reach that RAM, so wait for both paths to drain.
             #1;
             k = 0;
             while (k < 64 &&
@@ -238,40 +179,69 @@ module tb_z486 #(
         end
     endtask
 
-    // Load memory from file and initialize registers via plusargs
+    task automatic dump_results();
+        begin
+            $display("RESULT REG: eax=0x%08x ecx=0x%08x edx=0x%08x ebx=0x%08x",
+                     dut.EAX, dut.ECX, dut.EDX, dut.EBX);
+            $display("RESULT REG: esp=0x%08x ebp=0x%08x esi=0x%08x edi=0x%08x",
+                     dut.ESP, dut.EBP, dut.ESI, dut.EDI);
+            $display("RESULT REG: eflags=0x%08x cs=0x%04x ds=0x%04x es=0x%04x ss=0x%04x",
+                     dut.EFLAGS, dut.CS, dut.DS, dut.ES, dut.SS);
+            $display("RESULT REG: fs=0x%04x gs=0x%04x ip=0x%08x",
+                     dut.FS, dut.GS, stop_after_first ? dut.debug_ip : dut.EIP);
+            $display("RESULT SEG: cs base=0x%08x limit=0x%05x flags=0x%04x",
+                     dut.segs[ZSEG_CS].base, dut.segs[ZSEG_CS].limit_raw, dut.segs[ZSEG_CS].flags);
+            $display("RESULT SEG: ds base=0x%08x limit=0x%05x flags=0x%04x",
+                     dut.segs[ZSEG_DS].base, dut.segs[ZSEG_DS].limit_raw, dut.segs[ZSEG_DS].flags);
+            $display("RESULT SEG: es base=0x%08x limit=0x%05x flags=0x%04x",
+                     dut.segs[ZSEG_ES].base, dut.segs[ZSEG_ES].limit_raw, dut.segs[ZSEG_ES].flags);
+            $display("RESULT SEG: ss base=0x%08x limit=0x%05x flags=0x%04x",
+                     dut.segs[ZSEG_SS].base, dut.segs[ZSEG_SS].limit_raw, dut.segs[ZSEG_SS].flags);
+            $display("RESULT SEG: fs base=0x%08x limit=0x%05x flags=0x%04x",
+                     dut.segs[ZSEG_FS].base, dut.segs[ZSEG_FS].limit_raw, dut.segs[ZSEG_FS].flags);
+            $display("RESULT SEG: gs base=0x%08x limit=0x%05x flags=0x%04x",
+                     dut.segs[ZSEG_GS].base, dut.segs[ZSEG_GS].limit_raw, dut.segs[ZSEG_GS].flags);
+            $display("RESULT SEG: tr sel=0x%04x base=0x%08x limit=0x%05x flags=0x%04x",
+                     dut.TR, dut.segs[ZSEG_TR].base, dut.segs[ZSEG_TR].limit_raw, dut.segs[ZSEG_TR].flags);
+            for (int i = 0; i < ram_cnt; i++) begin
+                $display("RESULT MEM: @%0d=%d", ram_addrs[i], mem[ram_addrs[i]]);
+            end
+            $display("RESULT REG: q_len=0 q_consumed=0");
+        end
+    endtask
+
     string memfile;
     longint cs_arg, ds_arg, es_arg, ss_arg, fs_arg, gs_arg;
     longint ip_arg, d_arg;
     longint eax_arg, ecx_arg, edx_arg, ebx_arg;
     longint esp_arg, ebp_arg, esi_arg, edi_arg;
-    longint eflags_arg;
-    longint cr0_arg, cr3_arg;
-
-    // Segment cache plusargs (for protected mode tests)
+    longint eflags_arg, cr0_arg, cr3_arg;
     longint cs_base, cs_limit, cs_flags;
     longint ds_base, ds_limit, ds_flags;
     longint es_base, es_limit, es_flags;
     longint ss_base, ss_limit, ss_flags;
     longint fs_base, fs_limit, fs_flags;
     longint gs_base, gs_limit, gs_flags;
-
-    // Descriptor table register plusargs
-    longint gdt_base_arg, gdt_limit_arg;
-    longint idt_base_arg, idt_limit_arg;
-
-    // Task register plusargs
+    longint gdt_base_arg, gdt_limit_arg, idt_base_arg, idt_limit_arg;
     longint tr_sel_arg, tr_base_arg, tr_limit_arg, tr_flags_arg;
+    int cycle = 0;
+
+    function automatic z486_seg_t mk_seg(
+        input logic [15:0] sel, input logic [31:0] base,
+        input logic [19:0] lim, input logic [15:0] flg
+    );
+        z486_seg_t s;
+        s.sel = sel; s.base = base; s.limit_raw = lim; s.flags = flg;
+        return s;
+    endfunction
 
     initial begin
-        // Get memory file
         if ($value$plusargs("mem=%s", memfile)) begin
             $readmemh(memfile, mem);
             $display("Loaded memory from %s", memfile);
         end
-
-        // Get initial register values
-        if (!$value$plusargs("cr0=%d", cr0_arg)) cr0_arg = 32'h0000_0000;
-        if (!$value$plusargs("cr3=%d", cr3_arg)) cr3_arg = 32'h0000_0000;
+        if (!$value$plusargs("cr0=%d", cr0_arg)) cr0_arg = 0;
+        if (!$value$plusargs("cr3=%d", cr3_arg)) cr3_arg = 0;
         if (!$value$plusargs("eax=%d", eax_arg)) eax_arg = 0;
         if (!$value$plusargs("ecx=%d", ecx_arg)) ecx_arg = 0;
         if (!$value$plusargs("edx=%d", edx_arg)) edx_arg = 0;
@@ -280,8 +250,7 @@ module tb_z486 #(
         if (!$value$plusargs("ebp=%d", ebp_arg)) ebp_arg = 0;
         if (!$value$plusargs("esi=%d", esi_arg)) esi_arg = 0;
         if (!$value$plusargs("edi=%d", edi_arg)) edi_arg = 0;
-        if (!$value$plusargs("eflags=%d", eflags_arg)) eflags_arg = 32'h00000002;
-
+        if (!$value$plusargs("eflags=%d", eflags_arg)) eflags_arg = 32'h0000_0002;
         if (!$value$plusargs("cs=%d", cs_arg)) cs_arg = 32'h0000_F000;
         if (!$value$plusargs("ds=%d", ds_arg)) ds_arg = 0;
         if (!$value$plusargs("es=%d", es_arg)) es_arg = 0;
@@ -290,11 +259,8 @@ module tb_z486 #(
         if (!$value$plusargs("gs=%d", gs_arg)) gs_arg = 0;
         if (!$value$plusargs("ip=%d", ip_arg)) ip_arg = 0;
         if (!$value$plusargs("d=%d", d_arg)) d_arg = 1;
-
         if (!$value$plusargs("cycles=%d", max_cycles)) max_cycles = 30000;
-        if (!$value$plusargs("reads=%d", stop_reads)) stop_reads = 0;
 
-        // Segment cache plusargs (only used when CR0.PE=1)
         if (!$value$plusargs("cs_base=%d", cs_base)) cs_base = 0;
         if (!$value$plusargs("cs_limit=%d", cs_limit)) cs_limit = 20'hFFFFF;
         if (!$value$plusargs("cs_flags=%d", cs_flags)) cs_flags = 16'hA1E0;
@@ -314,25 +280,20 @@ module tb_z486 #(
         if (!$value$plusargs("gs_limit=%d", gs_limit)) gs_limit = 20'hFFFFF;
         if (!$value$plusargs("gs_flags=%d", gs_flags)) gs_flags = 16'h21E0;
 
-        // Descriptor table registers
         if (!$value$plusargs("gdt_base=%d", gdt_base_arg)) gdt_base_arg = 0;
         if (!$value$plusargs("gdt_limit=%d", gdt_limit_arg)) gdt_limit_arg = 16'h03FF;
         if (!$value$plusargs("idt_base=%d", idt_base_arg)) idt_base_arg = 0;
         if (!$value$plusargs("idt_limit=%d", idt_limit_arg)) idt_limit_arg = 16'h03FF;
-
-        // Task register
         if (!$value$plusargs("tr_sel=%d", tr_sel_arg)) tr_sel_arg = 0;
         if (!$value$plusargs("tr_base=%d", tr_base_arg)) tr_base_arg = 0;
         if (!$value$plusargs("tr_limit=%d", tr_limit_arg)) tr_limit_arg = 0;
         if (!$value$plusargs("tr_flags=%d", tr_flags_arg)) tr_flags_arg = 0;
 
-        // Check for stop_on_halt mode
         if ($test$plusargs("stop_on_halt")) begin
             stop_on_halt = 1'b1;
             stop_after_first = 1'b0;
         end
 
-        // Collect RAM check addresses
         ram_cnt = 0;
         for (int i = 0; i < 1024; i++) begin
             string argname;
@@ -341,240 +302,121 @@ module tb_z486 #(
             if ($value$plusargs({argname, "=%d"}, addr_val)) begin
                 ram_addrs[ram_cnt] = addr_val;
                 ram_cnt++;
-            end else
-                break;
+            end else break;
         end
 
-        // Reset sequence
-        #20;
-        reset_n = 0;
-        #10;
-
-        // Force initial register values
-        force dut.CR0 = cr0_arg;
-        force dut.CR3 = cr3_arg;
-        force dut.EAX = eax_arg;
-        force dut.ECX = ecx_arg;
-        force dut.EDX = edx_arg;
-        force dut.EBX = ebx_arg;
-        force dut.ESP = esp_arg;
-        force dut.EBP = ebp_arg;
-        force dut.ESI = esi_arg;
-        force dut.EDI = edi_arg;
-        force dut.EFLAGS = eflags_arg;
-        force dut.CS = cs_arg[15:0];
-        force dut.DS = ds_arg[15:0];
-        force dut.ES = es_arg[15:0];
-        force dut.SS = ss_arg[15:0];
-        force dut.FS = fs_arg[15:0];
-        force dut.GS = gs_arg[15:0];
-        force dut.EIP = ip_arg;
-
-        // Protected mode: force segment caches, GDTR, IDTR, D from CS.D_B
-        if (cr0_arg[0]) begin
-            force dut.seg_unit.seg_init_cs = build_seg_desc(cs_base, cs_limit[19:0], cs_flags[15:0]);
-            force dut.seg_unit.seg_init_ds = build_seg_desc(ds_base, ds_limit[19:0], ds_flags[15:0]);
-            force dut.seg_unit.seg_init_es = build_seg_desc(es_base, es_limit[19:0], es_flags[15:0]);
-            force dut.seg_unit.seg_init_ss = build_seg_desc(ss_base, ss_limit[19:0], ss_flags[15:0]);
-            force dut.seg_unit.seg_init_fs = build_seg_desc(fs_base, fs_limit[19:0], fs_flags[15:0]);
-            force dut.seg_unit.seg_init_gs = build_seg_desc(gs_base, gs_limit[19:0], gs_flags[15:0]);
-            force dut.seg_unit.seg_init_gdt = build_seg_desc(gdt_base_arg, gdt_limit_arg[19:0], 16'h0);
-            force dut.seg_unit.seg_init_idt = build_seg_desc(idt_base_arg, idt_limit_arg[19:0], 16'h0);
-            if (tr_sel_arg != 0) begin
-                force dut.TR = tr_sel_arg[15:0];
-                force dut.seg_unit.seg_init_tr = build_seg_desc(tr_base_arg, tr_limit_arg[19:0], tr_flags_arg[15:0]);
+        // Build effective segment descriptors
+        begin
+            z486_seg_t s_cs, s_ds, s_es, s_ss, s_fs, s_gs, s_tr;
+            logic [1:0] init_cpl;
+            if (cr0_arg[0]) begin
+                s_cs = mk_seg(cs_arg[15:0], cs_base[31:0], cs_limit[19:0], cs_flags[15:0]);
+                s_ds = mk_seg(ds_arg[15:0], ds_base[31:0], ds_limit[19:0], ds_flags[15:0]);
+                s_es = mk_seg(es_arg[15:0], es_base[31:0], es_limit[19:0], es_flags[15:0]);
+                s_ss = mk_seg(ss_arg[15:0], ss_base[31:0], ss_limit[19:0], ss_flags[15:0]);
+                s_fs = mk_seg(fs_arg[15:0], fs_base[31:0], fs_limit[19:0], fs_flags[15:0]);
+                s_gs = mk_seg(gs_arg[15:0], gs_base[31:0], gs_limit[19:0], gs_flags[15:0]);
+                s_tr = mk_seg(tr_sel_arg[15:0], tr_base_arg[31:0], tr_limit_arg[19:0], tr_flags_arg[15:0]);
+                init_cpl = eflags_arg[17] ? 2'd3 : cs_arg[1:0];
+            end else begin
+                logic [15:0] rm_cs_f, rm_d_f;
+                rm_cs_f = z486_make_seg_flags(4'hB, 1'b1, 2'd0, 1'b1, d_arg[0], 1'b0, 1'b1);
+                rm_d_f  = z486_make_seg_flags(4'h3, 1'b1, 2'd0, 1'b1, 1'b0,     1'b0, 1'b1);
+                s_cs = mk_seg(cs_arg[15:0], {12'd0, cs_arg[15:0], 4'd0}, 20'h0FFFF, rm_cs_f);
+                s_ds = mk_seg(ds_arg[15:0], {12'd0, ds_arg[15:0], 4'd0}, 20'h0FFFF, rm_d_f);
+                s_es = mk_seg(es_arg[15:0], {12'd0, es_arg[15:0], 4'd0}, 20'h0FFFF, rm_d_f);
+                s_ss = mk_seg(ss_arg[15:0], {12'd0, ss_arg[15:0], 4'd0}, 20'h0FFFF, rm_d_f);
+                s_fs = mk_seg(fs_arg[15:0], {12'd0, fs_arg[15:0], 4'd0}, 20'h0FFFF, rm_d_f);
+                s_gs = mk_seg(gs_arg[15:0], {12'd0, gs_arg[15:0], 4'd0}, 20'h0FFFF, rm_d_f);
+                s_tr = mk_seg(16'd0, 32'd0, 20'h0FFFF,
+                              z486_make_seg_flags(4'hB, 1'b0, 2'd0, 1'b1, 1'b0, 1'b0, 1'b1));
+                init_cpl = 2'd0;
             end
-            force dut.prefetch_inst.pf_fetch_addr = cs_base + ip_arg;
-        end else begin
-            // Real mode: initialize segment caches from selector values
-            begin
-                z486_pkg::seg_desc_t cs_desc;
-                cs_desc = z486_pkg::seg_desc_real_mode_code(cs_arg[15:0]);
-                cs_desc.D_B = d_arg[0];
-                force dut.seg_unit.seg_init_cs = cs_desc;
-            end
-            force dut.seg_unit.seg_init_ds = z486_pkg::seg_desc_real_mode(ds_arg[15:0]);
-            force dut.seg_unit.seg_init_es = z486_pkg::seg_desc_real_mode(es_arg[15:0]);
-            force dut.seg_unit.seg_init_ss = z486_pkg::seg_desc_real_mode(ss_arg[15:0]);
-            force dut.seg_unit.seg_init_fs = z486_pkg::seg_desc_real_mode(fs_arg[15:0]);
-            force dut.seg_unit.seg_init_gs = z486_pkg::seg_desc_real_mode(gs_arg[15:0]);
-            // In real mode: physical address = (CS << 4) + IP
-            force dut.prefetch_inst.pf_fetch_addr = (cs_arg << 4) + ip_arg;
+
+
+            #20;
+            reset_n = 0;
+            #10;
+            @(posedge clk);
+            #1;
+            reset_n = 1;
+            #1;
+
+            // Inject architectural state cleanly right after reset edge
+            dut.CR0 = cr0_arg[31:0] | 32'h0000_0010;
+            dut.CR3 = cr3_arg[31:0];
+            dut.gpr[0] = eax_arg[31:0];
+            dut.gpr[1] = ecx_arg[31:0];
+            dut.gpr[2] = edx_arg[31:0];
+            dut.gpr[3] = ebx_arg[31:0];
+            dut.gpr[4] = esp_arg[31:0];
+            dut.gpr[5] = ebp_arg[31:0];
+            dut.gpr[6] = esi_arg[31:0];
+            dut.gpr[7] = edi_arg[31:0];
+            dut.EFLAGS = (eflags_arg[31:0] & ~32'h0000_8028) | 32'h0000_0002;
+            dut.EIP    = ip_arg[31:0];
+            dut.cpl    = init_cpl;
+            dut.segs[ZSEG_CS] = s_cs;
+            dut.segs[ZSEG_DS] = s_ds;
+            dut.segs[ZSEG_ES] = s_es;
+            dut.segs[ZSEG_SS] = s_ss;
+            dut.segs[ZSEG_FS] = s_fs;
+            dut.segs[ZSEG_GS] = s_gs;
+            dut.segs[ZSEG_TR] = s_tr;
+            dut.gdtr_base  = gdt_base_arg[31:0];
+            dut.gdtr_limit = gdt_limit_arg[15:0];
+            dut.idtr_base  = idt_base_arg[31:0];
+            dut.idtr_limit = idt_limit_arg[15:0];
+            dut.prefetch_inst.pf_eip = ip_arg[31:0];
+            dut.prefetch_inst.d1_eip = ip_arg[31:0];
+            dut.prefetch_inst.rd_ptr = {1'b0, s_cs.base[3:0] + ip_arg[3:0]};
+            dut.prefetch_inst.wr_ptr = {1'b0, s_cs.base[3:0] + ip_arg[3:0]};
         end
 
-        // Release after a few cycles
-        #50;
-        reset_n = 1;
-        release dut.CR0;
-        release dut.CR3;
-        release dut.EAX;
-        release dut.ECX;
-        release dut.EDX;
-        release dut.EBX;
-        release dut.ESP;
-        release dut.EBP;
-        release dut.ESI;
-        release dut.EDI;
-        release dut.EFLAGS;
-        release dut.CS;
-        release dut.DS;
-        release dut.ES;
-        release dut.SS;
-        release dut.FS;
-        release dut.GS;
-        release dut.EIP;
-        release dut.prefetch_inst.pf_fetch_addr;
-        // Release init value forces; reset has loaded the compact descriptor bank.
-        release dut.seg_unit.seg_init_cs;
-        release dut.seg_unit.seg_init_ds;
-        release dut.seg_unit.seg_init_es;
-        release dut.seg_unit.seg_init_ss;
-        release dut.seg_unit.seg_init_fs;
-        release dut.seg_unit.seg_init_gs;
-        release dut.seg_unit.seg_init_idt;
-        release dut.seg_unit.seg_init_gdt;
-        release dut.seg_unit.seg_init_tr;
-        if (tr_sel_arg != 0)
-            release dut.TR;
+        forever begin
+            @(posedge clk);
+            cycle++;
 
-        start_time = $time;
-    end
-
-    // Main test loop
-    integer cycle = 0;
-    reg prev_instruction_boundary = 0;
-    always @(posedge clk) begin
-        if (reset_n) begin
-            cycle <= cycle + 1;
-
-            // Count instructions
-            prev_instruction_boundary <= instruction_boundary;
-            if (instruction_boundary && !prev_instruction_boundary) begin
-                instruction_count <= instruction_count + 1;
+            // Branch flush telemetry expected by test_singlestep_real.py (+trace_flush)
+            if ($test$plusargs("trace_flush")) begin
+                if (dut.ex_flush_valid) begin
+                    logic [31:0] fa;
+                    fa = dut.segs[ZSEG_CS].base + dut.ex_flush_eip;
+                    $display("BIU FLUSH: pf_flush_addr=%08x pf_byte_offset=%0d", fa, fa[1:0]);
+                end else if (dut.ex_br_v_r && dut.ex_br_tk_r) begin
+                    logic [31:0] fa;
+                    fa = dut.segs[ZSEG_CS].base + dut.ex_br_tgt_r;
+                    $display("BIU FLUSH: pf_flush_addr=%08x pf_byte_offset=%0d", fa, fa[1:0]);
+                end
+            end
+            if ($test$plusargs("trace_ex") && dut.ex_state != 0) begin
+                $display("EX cyc=%0d st=%0d op=%0d mop=%0d am=%0d seg=%0d off=%08x lin=%08x vhit=%0d adone=%0d rdata=%08x a=%08x b=%08x",
+                         cycle, dut.ex_state, dut.ex_uop.op, dut.ex_uop.mem_op, dut.ex_uop.addr_mode,
+                         dut.cur_eff_seg, dut.cur_mem_off, dut.cur_mem_lin, dut.ex_vipt_hit,
+                         dut.mmu_auth_done, dut.mmu_auth_rdata64[31:0], dut.cur_src_a, dut.cur_src_b);
             end
 
-            if ($test$plusargs("trace_ucode") && !dut.stall) begin
-                $display("UCODE uc_addr=%0h op=%0h src=%0h alu_src=%0h dest=%0h opcode=%0h bus=%02h alu_res=%08x SIGMA=%08x shifter=%0d",
-                         dut.uc_addr, dut.uc_aluop, dut.uc_source, dut.uc_alu_src,
-                         dut.uc_dest, dut.uc_opcode, dut.uc_buscode, dut.alu_result, dut.SIGMA, dut.use_shifter_result);
-            end
-            if ($test$plusargs("trace_decode") && dut.decoder_inst.head_v) begin
-                $display("DECODE opcode=%02x entry=%03x modrm=%02x has_modrm=%0d skel_v=%0d 0f=%0d rep=%0d",
-                         dut.i_bus.opcode, dut.i_bus.entry_point, dut.i_bus.modrm, dut.i_bus.has_modrm,
-                         dut.decoder_inst.skel_v,
-                         dut.i_bus.has_0f, dut.i_bus.has_rep);
+            // Fault telemetry
+            if (dut.exc_notify_valid && !fault_detected) begin
+                fault_vector   = {24'd0, dut.exc_notify_vec};
+                fault_detected = 1'b1;
+                $display("RESULT FAULT: vector=%0d", fault_vector);
             end
 
-            // Check termination conditions
-            if (cycle >= max_cycles) begin
-                $display("TIMEOUT after %0d cycles", max_cycles);
-                $finish;
-            end
 
             if (stop_on_halt && instruction_count >= 2) begin
                 $display("Completed 2 instructions at cycle %0d", cycle);
                 wait_dcache_store_drain();
-
-                // Print final register state
-                $display("RESULT REG: eax=0x%08x ecx=0x%08x edx=0x%08x ebx=0x%08x",
-                         dut.EAX, dut.ECX, dut.EDX, dut.EBX);
-                $display("RESULT REG: esp=0x%08x ebp=0x%08x esi=0x%08x edi=0x%08x",
-                         dut.ESP, dut.EBP, dut.ESI, dut.EDI);
-                $display("RESULT REG: eflags=0x%08x cs=0x%04x ds=0x%04x es=0x%04x ss=0x%04x",
-                         dut.EFLAGS, dut.CS, dut.DS, dut.ES, dut.SS);
-                $display("RESULT REG: fs=0x%04x gs=0x%04x ip=0x%08x",
-                         dut.FS, dut.GS, dut.EIP);
-
-                // Print segment caches (for protected mode tests)
-                $display("RESULT SEG: cs base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_CS].base, dut.seg_unit.desc_cache[SEG_CS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_CS]));
-                $display("RESULT SEG: ds base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_DS].base, dut.seg_unit.desc_cache[SEG_DS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_DS]));
-                $display("RESULT SEG: es base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_ES].base, dut.seg_unit.desc_cache[SEG_ES].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_ES]));
-                $display("RESULT SEG: ss base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_SS].base, dut.seg_unit.desc_cache[SEG_SS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_SS]));
-                $display("RESULT SEG: fs base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_FS].base, dut.seg_unit.desc_cache[SEG_FS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_FS]));
-                $display("RESULT SEG: gs base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_GS].base, dut.seg_unit.desc_cache[SEG_GS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_GS]));
-                $display("RESULT SEG: tr sel=0x%04x base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.TR, dut.seg_unit.desc_cache[6].base, dut.seg_unit.desc_cache[6].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[6]));
-
-                // Print requested RAM locations
-                for (int i = 0; i < ram_cnt; i++) begin
-                    $display("RESULT MEM: @%0d=%d", ram_addrs[i], mem[ram_addrs[i]]);
-                end
-
-                // Print queue info
-                $display("RESULT REG: q_len=0 q_consumed=0");  // Placeholder
-
+                dump_results();
                 $finish;
             end
 
-            if (stop_after_first && dbg_first_done) begin
+            if (stop_after_first && dut.dbg_first_done) begin
                 $display("First instruction completed at cycle %0d", cycle);
                 wait_dcache_store_drain();
-
-                // Print final register state
-                $display("RESULT REG: eax=0x%08x ecx=0x%08x edx=0x%08x ebx=0x%08x",
-                         dut.EAX, dut.ECX, dut.EDX, dut.EBX);
-                $display("RESULT REG: esp=0x%08x ebp=0x%08x esi=0x%08x edi=0x%08x",
-                         dut.ESP, dut.EBP, dut.ESI, dut.EDI);
-                $display("RESULT REG: eflags=0x%08x cs=0x%04x ds=0x%04x es=0x%04x ss=0x%04x",
-                         dut.EFLAGS, dut.CS, dut.DS, dut.ES, dut.SS);
-                $display("RESULT REG: fs=0x%04x gs=0x%04x ip=0x%08x",
-                         dut.FS, dut.GS, dut.debug_ip);
-
-                // Print segment caches (for protected mode tests)
-                $display("RESULT SEG: cs base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_CS].base, dut.seg_unit.desc_cache[SEG_CS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_CS]));
-                $display("RESULT SEG: ds base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_DS].base, dut.seg_unit.desc_cache[SEG_DS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_DS]));
-                $display("RESULT SEG: es base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_ES].base, dut.seg_unit.desc_cache[SEG_ES].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_ES]));
-                $display("RESULT SEG: ss base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_SS].base, dut.seg_unit.desc_cache[SEG_SS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_SS]));
-                $display("RESULT SEG: fs base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_FS].base, dut.seg_unit.desc_cache[SEG_FS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_FS]));
-                $display("RESULT SEG: gs base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.seg_unit.desc_cache[SEG_GS].base, dut.seg_unit.desc_cache[SEG_GS].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[SEG_GS]));
-                $display("RESULT SEG: tr sel=0x%04x base=0x%08x limit=0x%05x flags=0x%04x",
-                         dut.TR, dut.seg_unit.desc_cache[6].base, dut.seg_unit.desc_cache[6].limit,
-                         extract_seg_flags(dut.seg_unit.desc_cache[6]));
-
-                // Print requested RAM locations
-                for (int i = 0; i < ram_cnt; i++) begin
-                    $display("RESULT MEM: @%0d=%d", ram_addrs[i], mem[ram_addrs[i]]);
-                end
-
-                // Print queue info
-                $display("RESULT REG: q_len=0 q_consumed=0");  // Placeholder
-
-                $finish;
-            end
-
-            if (!stop_after_first && stop_reads > 0 && fetch_count >= stop_reads) begin
-                $display("Reached %0d memory reads at cycle %0d", stop_reads, cycle);
-                #50;
+                dump_results();
                 $finish;
             end
         end
     end
-
-    // Waveform dump initial begin if ($test$plusargs("trace")) begin $dumpfile("trace.vcd"); $dumpvars(0, tb_z486); end end
-
 endmodule

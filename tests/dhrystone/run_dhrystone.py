@@ -190,6 +190,18 @@ def build_memory_image(binary_file: Path) -> None:
 
 
 def rtl_sources(core: str, core_dir: Path) -> list[Path]:
+    if core == "z486_current" and (core_dir / "z486_roms.sv").exists():
+        rtl_list = core_dir / "boards/common/rtl_sources.f"
+        sources = [
+            core_dir / line.strip()
+            for line in rtl_list.read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#") and not line.strip().startswith("boards/")
+        ]
+        missing = [str(path) for path in sources if not path.exists()]
+        if missing:
+            raise FileNotFoundError("missing RTL source(s): " + ", ".join(missing))
+        return sources
+
     package_name, top_name = CORE_FILES[core]
     names = [package_name, *BASE_RTL, "decoder.sv", "prefetch.sv", top_name]
     for optional_name in (
@@ -239,10 +251,9 @@ def rtl_sources(core: str, core_dir: Path) -> list[Path]:
 
 
 def copy_ucode_files(core_dir: Path, build_dir: Path) -> None:
-    # Copy whichever ROM images the core revision provides (older cores use
-    # the expanded ucode45.hex; current cores predecode in hardware).
-    for name in ("ucode.hex", "ucode45.hex", "pla_entry_rom.hex",
-                 "pla_group_entry.hex"):
+    # Copy whichever ROM images the core revision provides.
+    for name in ("ucode.hex", "dispatch_op.hex", "dispatch_grp.hex",
+                 "ucode45.hex", "pla_entry_rom.hex", "pla_group_entry.hex"):
         src = core_dir / name
         if src.exists():
             shutil.copy2(src, build_dir / name)
@@ -274,8 +285,17 @@ def build_core(
         "--timing",
         "-Wall",
         "-Wno-fatal",
+        "-Wno-TIMESCALEMOD",
+        "-Wno-VARHIDDEN",
         "-Wno-UNOPTFLAT",
         "-Wno-SYNCASYNCNET",
+        "-Wno-LATCH",
+        "-Wno-MULTIDRIVEN",
+        "-Wno-CASEINCOMPLETE",
+        "-Wno-WIDTH",
+        "-Wno-UNUSED",
+        "-Wno-UNDRIVEN",
+        f'-DZ486_ROM_DIR="{core_dir}"',
         "-cc",
         "--exe",
         "-O3",

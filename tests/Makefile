@@ -1,15 +1,12 @@
 # Makefile for z486 testing
 #
-# Builds and runs single-instruction tests for the z486 core
+# Builds and runs instruction, protected-mode, cache, x87, and timing tests for the z486 core
 
 # Paths
 Z486_DIR := ..
 VERILATOR := verilator
 
 # Source files
-# Note: muldiv.sv and bus_prefetch.sv are standalone modules that can optionally
-# replace the inline mul/div and bus/prefetch code in z486.sv.
-# Currently z486.sv uses inline code; uncomment modules below when integrating.
 X87_DIR := $(Z486_DIR)/x87
 X87_REF_DIR := x87_reference
 X87_UCODE_GEN := $(X87_DIR)/x87_ucode.svh \
@@ -24,38 +21,54 @@ X87_POLY_GEN := $(X87_DIR)/x87_poly_rom.svh
 X87_GEN := $(X87_UCODE_GEN) $(X87_COMMAND_GEN) $(X87_LOGEXP_GEN) $(X87_POLY_GEN)
 X87_RTL := $(X87_DIR)/x87_pkg.sv \
 			$(X87_DIR)/x87_ucode_pkg.sv \
-			$(X87_DIR)/x87_bridge.sv \
 			$(X87_DIR)/x87_ucode_rom.sv \
 			$(X87_DIR)/x87_sequencer.sv \
 			$(X87_DIR)/x87_executor.sv \
 			$(X87_DIR)/x87_transfer_fifo.sv \
 			$(X87_DIR)/x87_stack_mem.sv \
 			$(X87_DIR)/x87_command_rom.sv \
-			$(X87_DIR)/x87_control.sv \
-			$(X87_DIR)/x87_unit.sv
+			$(X87_DIR)/x87_control.sv
 
-RTL_SRCS := $(Z486_DIR)/z486_pkg.sv $(X87_DIR)/x87_pkg.sv \
-			$(X87_DIR)/x87_ucode_pkg.sv $(Z486_DIR)/z486.sv \
-			$(Z486_DIR)/cpu_throttle.sv $(Z486_DIR)/interrupt_controller.sv \
-			$(Z486_DIR)/ucode_rom.sv $(Z486_DIR)/microsequencer.sv $(Z486_DIR)/event_control.sv $(Z486_DIR)/hardwired_control.sv $(Z486_DIR)/data_access.sv \
-			$(Z486_DIR)/data_unit.sv $(Z486_DIR)/address_unit.sv \
-			$(Z486_DIR)/shifter.sv $(Z486_DIR)/mul_div.sv \
-			$(Z486_DIR)/decoder.sv \
-			$(Z486_DIR)/alu.sv $(Z486_DIR)/prefetch.sv \
-			$(Z486_DIR)/paging_unit.sv $(Z486_DIR)/paging_tlb.sv $(Z486_DIR)/paging_walker.sv \
-			$(Z486_DIR)/memory.sv $(Z486_DIR)/bus_unit.sv $(Z486_DIR)/cache_unit.sv $(Z486_DIR)/l1_cache.sv $(Z486_DIR)/l1_icache.sv \
-			$(filter-out $(X87_DIR)/x87_pkg.sv $(X87_DIR)/x87_ucode_pkg.sv,$(X87_RTL)) \
-			$(Z486_DIR)/dsp_mul.sv $(Z486_DIR)/protection.sv $(Z486_DIR)/segmentation_unit.sv
-RTL_DEPS := $(Z486_DIR)/ucode_recipes.svh $(Z486_DIR)/pb_b1_class.svh $(X87_GEN) \
+RTL_SRCS := $(Z486_DIR)/z486_pkg.sv \
+			$(Z486_DIR)/z486_roms.sv \
+			$(Z486_DIR)/cpu_throttle.sv \
+			$(Z486_DIR)/dsp_mul.sv \
+			$(Z486_DIR)/z486_eu2_sidecar.sv \
+			$(Z486_DIR)/z486_eu3_x87.sv \
+			$(Z486_DIR)/z486_btb_pf.sv \
+			$(Z486_DIR)/z486_decoder.sv \
+			$(Z486_DIR)/z486_mmu_arb.sv \
+			$(Z486_DIR)/z486_prot_pm.sv \
+			$(Z486_DIR)/memory.sv \
+			$(Z486_DIR)/bus_unit.sv \
+			$(Z486_DIR)/cache_unit.sv \
+			$(Z486_DIR)/l1_cache.sv \
+			$(Z486_DIR)/l1_icache.sv \
+			$(Z486_DIR)/paging_tlb.sv \
+			$(Z486_DIR)/paging_walker.sv \
+			$(X87_RTL) \
+			$(Z486_DIR)/z486.sv
+
+RTL_DEPS := $(Z486_DIR)/z486_types.svh \
+			$(Z486_DIR)/z486_platform.svh \
+			$(Z486_DIR)/uop_defs.svh \
+			$(Z486_DIR)/rom_entries.svh \
+			$(Z486_DIR)/struct_op.svh \
+			$(Z486_DIR)/dispatch_op.hex \
+			$(Z486_DIR)/dispatch_grp.hex \
+			$(Z486_DIR)/ucode.hex \
+			$(X87_GEN) \
 			$(X87_DIR)/x87_logexp_rom.sv
-# Optional modules (not yet integrated):
-# RTL_SRCS += $(Z486_DIR)/muldiv.sv $(Z486_DIR)/bus_prefetch.sv
+
 TB_SRCS := tb_z486.sv
 CPP_SRCS := sim_main.cpp
 
-# Verilator flags (common, no --top-module — set per target)
+# Verilator flags (common, no --top-module -- set per target)
 VFLAGS_BASE := --timing
-VFLAGS_BASE += -Wall -Wno-fatal -Wno-UNOPTFLAT -Wno-SYNCASYNCNET
+VFLAGS_BASE += -Wall -Wno-fatal -Wno-TIMESCALEMOD -Wno-VARHIDDEN
+VFLAGS_BASE += -Wno-UNOPTFLAT -Wno-SYNCASYNCNET -Wno-LATCH -Wno-MULTIDRIVEN
+VFLAGS_BASE += -Wno-CASEINCOMPLETE -Wno-WIDTH -Wno-UNUSED -Wno-UNDRIVEN
+VFLAGS_BASE += -DZ486_ROM_DIR='"$(abspath $(Z486_DIR))"'
 VFLAGS_BASE += -cc --exe
 VFLAGS_BASE += -O3
 VFLAGS_BASE += --build
@@ -65,36 +78,29 @@ VFLAGS_BASE += -I$(X87_DIR)
 VFLAGS_BASE += -I$(X87_REF_DIR)
 VFLAGS_BASE += -CFLAGS "-std=c++14 -O3"
 
-# With VCD trace support (singlestep tests — short runs, need waveforms)
+# With VCD trace support (singlestep tests -- short runs, need waveforms)
 VFLAGS := $(VFLAGS_BASE) --trace --trace-structs
-# With FST trace (test386/test186 — millions of cycles, FST is compact)
+# With FST trace (test386 -- millions of cycles, FST is compact)
 VFLAGS_FST := $(VFLAGS_BASE) --trace-fst
-# Without trace (default test386/test186 build)
+# Without trace (default unit tests and snapshot replay)
 VFLAGS_NOTRACE := $(VFLAGS_BASE)
 
 # test386 testbench sources
 TB386_SRCS := tb_test386.sv
 CPP386_SRCS := sim_main_test386.cpp
 
-# test186 testbench sources (80186 test suite)
-TB186_SRCS := tb_test186.sv
-CPP186_SRCS := sim_main_test186.cpp
-
 # protected mode testbench sources
 TB_PROT_SRCS := tb_protected_mode.sv
-TB_PROT_DEPS := m0_profile.svh   # included by the testbench: prerequisite only
 CPP_PROT_SRCS := sim_main_protected_mode.cpp
 CPP_QUAKE_SNAPSHOT_SRCS := sim_main_quake_snapshot.cpp
 
-# L1 cache unit test
+# Unit test sources
 TB_L1_SRCS := tb_l1_cache.sv
 CPP_L1_SRCS := sim_main_l1_cache.cpp
 TB_L1I_SRCS := tb_l1_icache.sv
 CPP_L1I_SRCS := sim_main_l1_icache.cpp
 TB_MEMORY_ORDER_SRCS := tb_memory_order.sv
 CPP_MEMORY_ORDER_SRCS := sim_main_memory_order.cpp
-TB_X87_BRIDGE_SRCS := tb_x87_bridge.sv
-CPP_X87_BRIDGE_SRCS := sim_main_x87_bridge.cpp
 TB_X87_SEQ_SRCS := tb_x87_sequencer.sv
 CPP_X87_SEQ_SRCS := sim_main_x87_sequencer.cpp
 TB_X87_EXECUTOR_SRCS := tb_x87_executor.sv
@@ -106,70 +112,72 @@ CPP_X87_CORE_SRCS := sim_main_x87_core.cpp
 TB_X87_FIFO_SRCS := tb_x87_transfer_fifo.sv
 CPP_X87_FIFO_SRCS := sim_main_x87_transfer_fifo.cpp
 
-# PLA4 verification testbench sources
-TB_PLA4_SRCS := tb_protection_pla4.sv
-CPP_PLA4_SRCS := sim_main_pla4.cpp
-PLA4_RTL := $(Z486_DIR)/protection.sv
-
 # Targets
-.PHONY: all build test-simple test-full test-386 test-186 test-protected test-pla4 test-l1-cache test-l1-icache test-memory-order test-x87-bridge test-x87-sequencer test-x87-executor test-x87-testfloat test-x87-fifo test-x87-core test-x87-integration test-x87-integer dhrystone clean help
+.PHONY: all build roms test test-simple test-full test-386 test-protected \
+        test-l1-cache test-l1-icache test-memory-order test-shared-mailbox \
+        test-x87-sequencer test-x87-executor test-x87-testfloat test-x87-fifo \
+        test-x87-core test-x87-integration test-x87-integer timing dhrystone clean help
 
 all: build
 
-# Build all testbenches
+# Build primary testbenches
 build: obj_dir/Vtb_z486 obj_dir/Vtb_protected_mode
+
+roms:
+	python3 $(Z486_DIR)/scripts/sync_roms.py
 
 obj_dir/Vtb_z486: $(RTL_SRCS) $(RTL_DEPS) $(TB_SRCS) $(CPP_SRCS)
 	@echo "Building z486 testbench with Verilator..."
-	cp -f ../*.hex .
+	cp -f $(Z486_DIR)/*.hex .
 	$(VERILATOR) $(VFLAGS) --top-module tb_z486 $(TB_SRCS) $(RTL_SRCS) $(CPP_SRCS)
 	@echo "Build complete: obj_dir/Vtb_z486"
 
-obj_dir/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_PROT_SRCS)
+obj_dir/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(CPP_PROT_SRCS)
 	@echo "Building protected mode testbench with Verilator..."
-	cp -f ../*.hex .
+	cp -f $(Z486_DIR)/*.hex .
 	$(VERILATOR) $(VFLAGS) --top-module tb_protected_mode $(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
 	@echo "Build complete: obj_dir/Vtb_protected_mode"
 
-obj_dir_x87/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_PROT_SRCS)
+obj_dir_x87/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(CPP_PROT_SRCS)
 	@echo "Building x87-enabled protected mode testbench with Verilator..."
-	cp -f ../*.hex .
+	cp -f $(Z486_DIR)/*.hex .
 	$(VERILATOR) $(VFLAGS) --Mdir obj_dir_x87 -GENABLE_X87=1 --top-module tb_protected_mode \
 		$(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
 	@echo "Build complete: obj_dir_x87/Vtb_protected_mode"
 
-obj_dir_quake/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_QUAKE_SNAPSHOT_SRCS)
+obj_dir_quake/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(CPP_QUAKE_SNAPSHOT_SRCS)
 	@echo "Building 64MB workload snapshot replay..."
-	cp -f ../*.hex .
+	cp -f $(Z486_DIR)/*.hex .
 	$(VERILATOR) $(VFLAGS_NOTRACE) --Mdir obj_dir_quake \
 		-GENABLE_X87=1 -GMEM_SIZE=67108864 --top-module tb_protected_mode \
 		$(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_QUAKE_SNAPSHOT_SRCS)
 	@echo "Build complete: obj_dir_quake/Vtb_protected_mode"
 
-obj_dir_quake_trace/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_QUAKE_SNAPSHOT_SRCS)
+obj_dir_quake_trace/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(CPP_QUAKE_SNAPSHOT_SRCS)
 	@echo "Building trace-enabled 64MB workload snapshot replay..."
-	cp -f ../*.hex .
+	cp -f $(Z486_DIR)/*.hex .
 	$(VERILATOR) $(VFLAGS_FST) --Mdir obj_dir_quake_trace \
 		-GENABLE_X87=1 -GMEM_SIZE=67108864 --top-module tb_protected_mode \
 		$(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_QUAKE_SNAPSHOT_SRCS)
 	@echo "Build complete: obj_dir_quake_trace/Vtb_protected_mode"
 
-# Replay ordinary workloads with the MiSTer-only mailbox cache policy enabled.
-obj_dir_quake_shared/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_QUAKE_SNAPSHOT_SRCS) Makefile
+# Replay ordinary workloads with the shared-mailbox cache policy enabled.
+obj_dir_quake_shared/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(CPP_QUAKE_SNAPSHOT_SRCS) Makefile
+	cp -f $(Z486_DIR)/*.hex .
 	$(VERILATOR) $(VFLAGS_NOTRACE) --Mdir obj_dir_quake_shared \
 		-GENABLE_X87=1 -GENABLE_SHARED_MAILBOX=1 -GMEM_SIZE=67108864 \
 		--top-module tb_protected_mode $(RTL_SRCS) $(TB_PROT_SRCS) $(CPP_QUAKE_SNAPSHOT_SRCS)
 
 obj_dir_x87_int/Vtb_z486: $(RTL_SRCS) $(RTL_DEPS) $(TB_SRCS) $(CPP_SRCS)
 	@echo "Building x87-enabled integer testbench with Verilator..."
-	cp -f ../*.hex .
+	cp -f $(Z486_DIR)/*.hex .
 	$(VERILATOR) $(VFLAGS) --Mdir obj_dir_x87_int -GENABLE_X87=1 --top-module tb_z486 \
 		$(TB_SRCS) $(RTL_SRCS) $(CPP_SRCS)
 	@echo "Build complete: obj_dir_x87_int/Vtb_z486"
 
 obj_dir/Vtb_test386: $(RTL_SRCS) $(RTL_DEPS) $(TB386_SRCS) $(CPP386_SRCS)
 	@echo "Building test386 testbench with Verilator..."
-	cp -f ../*.hex .
+	cp -f $(Z486_DIR)/*.hex .
 	$(VERILATOR) $(VFLAGS_FST) --top-module tb_test386 $(TB386_SRCS) $(RTL_SRCS) $(CPP386_SRCS)
 	@echo "Build complete: obj_dir/Vtb_test386"
 
@@ -188,11 +196,6 @@ obj_dir/Vtb_memory_order: $(Z486_DIR)/memory.sv $(Z486_DIR)/bus_unit.sv $(Z486_D
 	$(VERILATOR) $(VFLAGS_NOTRACE) --top-module tb_memory_order $(TB_MEMORY_ORDER_SRCS) \
 		$(Z486_DIR)/memory.sv $(Z486_DIR)/bus_unit.sv $(Z486_DIR)/cache_unit.sv $(Z486_DIR)/l1_cache.sv $(Z486_DIR)/l1_icache.sv $(CPP_MEMORY_ORDER_SRCS)
 	@echo "Build complete: obj_dir/Vtb_memory_order"
-
-obj_dir/Vtb_x87_bridge: $(X87_DIR)/x87_bridge.sv $(TB_X87_BRIDGE_SRCS) $(CPP_X87_BRIDGE_SRCS)
-	@echo "Building x87 bridge unit test with Verilator..."
-	$(VERILATOR) $(VFLAGS_NOTRACE) --top-module tb_x87_bridge $(TB_X87_BRIDGE_SRCS) $(X87_DIR)/x87_bridge.sv $(CPP_X87_BRIDGE_SRCS)
-	@echo "Build complete: obj_dir/Vtb_x87_bridge"
 
 $(X87_UCODE_GEN): $(X87_DIR)/build_x87_microcode.py
 	cd $(X87_DIR) && ./build_x87_microcode.py
@@ -286,7 +289,7 @@ test-simple: build
 
 test-full: build
 	@echo "Running z486 full instruction tests..."
-	./test_full_singlestep.py
+	./test_singlestep_real.py
 
 test-protected: obj_dir/Vtb_protected_mode
 	@echo "Running protected mode tests..."
@@ -308,7 +311,6 @@ test-memory-order: obj_dir/Vtb_memory_order
 	@echo "Running device/store ordering unit test..."
 	./obj_dir/Vtb_memory_order
 
-.PHONY: test-shared-mailbox
 test-shared-mailbox: obj_dir_l1_shared/Vtb_l1_cache obj_dir_l1i_shared/Vtb_l1_icache
 	./obj_dir_l1_shared/Vtb_l1_cache
 	./obj_dir_l1i_shared/Vtb_l1_icache
@@ -320,10 +322,6 @@ obj_dir_l1_shared/Vtb_l1_cache: tb_l1_cache.sv ../l1_cache.sv sim_main_l1_cache.
 obj_dir_l1i_shared/Vtb_l1_icache: tb_l1_icache.sv ../l1_icache.sv sim_main_l1_icache.cpp
 	$(VERILATOR) $(VFLAGS_NOTRACE) --Mdir obj_dir_l1i_shared \
 		-GENABLE_SHARED_MAILBOX=1 --top-module tb_l1_icache $^
-
-test-x87-bridge: obj_dir/Vtb_x87_bridge
-	@echo "Running x87 bridge unit test..."
-	./obj_dir/Vtb_x87_bridge
 
 test-x87-sequencer: obj_dir/Vtb_x87_sequencer
 	@echo "Running x87 sequencer unit test..."
@@ -360,6 +358,9 @@ test-x87-integer: obj_dir_x87_int/Vtb_z486
 	Z486_TESTBENCH=$(CURDIR)/obj_dir_x87_int/Vtb_z486 ./test_singlestep_real.py --no-color
 	Z486_TESTBENCH=$(CURDIR)/obj_dir_x87_int/Vtb_z486 ./test_singlestep_protected.py -nt
 
+timing: obj_dir_x87/Vtb_protected_mode
+	python3 run_timing.py $(TIMING_ARGS)
+
 dhrystone:
 	$(MAKE) -C dhrystone compare
 
@@ -370,6 +371,11 @@ clean:
 	rm -rf obj_dir_x87_core
 	rm -rf obj_dir_x87
 	rm -rf obj_dir_x87_int
+	rm -rf obj_dir_quake
+	rm -rf obj_dir_quake_trace
+	rm -rf obj_dir_quake_shared
+	rm -rf obj_dir_l1_shared
+	rm -rf obj_dir_l1i_shared
 	rm -rf obj_dir
 	rm -f trace.fst trace.vcd
 	rm -f result.txt
@@ -381,16 +387,19 @@ help:
 	@echo "=================="
 	@echo ""
 	@echo "Targets:"
-	@echo "  make build          - Build all testbenches with Verilator"
-	@echo "  make test-simple    - Run default test suite (~13 test files)"
-	@echo "  make test-386       - Run test386.asm"
-	@echo "  make test-l1-cache  - Run PIPT L1 cache unit test"
-	@echo "  make test-l1-icache - Run PIPT L1 instruction cache unit test"
-	@echo "  make test-memory-order - Run device/store ordering unit test"
-	@echo "  make test-x87-bridge - Run x87 protocol bridge unit test"
-	@echo "  make test-x87-core - Run x87 state and transfer unit test"
-	@echo "  make test-x87-testfloat - Check arithmetic with Berkeley TestFloat"
-	@echo "  make test-x87-integration - Run x87-enabled CPU protocol test"
-	@echo "  make dhrystone      - Compare released z386 and current z486 on Dhrystone"
-	@echo "  make clean          - Remove build artifacts"
-	@echo "  make help           - Show this help message"
+	@echo "  make build                 - Build primary testbenches with Verilator"
+	@echo "  make roms                  - Regenerate microcode and dispatch ROMs"
+	@echo "  make test-simple           - Run simple instruction tests"
+	@echo "  make test-protected        - Run protected-mode regression tests"
+	@echo "  make test-386              - Run test386.asm"
+	@echo "  make test-l1-cache         - Run VIPT L1 data cache unit test"
+	@echo "  make test-l1-icache        - Run L1 instruction cache unit test"
+	@echo "  make test-memory-order     - Run device/store ordering unit test"
+	@echo "  make test-shared-mailbox   - Run shared-mailbox cache policy tests"
+	@echo "  make test-x87-core         - Run x87 state and transfer unit test"
+	@echo "  make test-x87-testfloat    - Check arithmetic with Berkeley TestFloat"
+	@echo "  make test-x87-integration  - Run x87-enabled CPU protocol tests"
+	@echo "  make timing                - Run 65-kernel instruction & micro-kernel timing suite"
+	@echo "  make dhrystone             - Run Dhrystone benchmark"
+	@echo "  make clean                 - Remove build artifacts"
+	@echo "  make help                  - Show this help message"

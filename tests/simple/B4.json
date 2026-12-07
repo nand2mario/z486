@@ -1,0 +1,34 @@
+[
+  {
+    "name": "mov ah, imm8 preserves the other EAX bytes",
+    "bytes": [180, 170],
+    "initial": {"regs": {"eax": 287454020, "esp": 4096, "cs": 0, "ds": 0, "es": 0, "ss": 0, "ip": 0, "d": 1, "eflags": 2},
+                "ram": [[0, 180], [1, 170], [2, 144]]},
+    "final": {"regs": {"eax": 287484484, "ip": 2, "eflags": 2}, "ram": []},
+    "idx": 0
+  },
+  {
+    "name": "mov ch, imm8 preserves the other ECX bytes",
+    "bytes": [181, 187],
+    "initial": {"regs": {"ecx": 1432778632, "esp": 4096, "cs": 0, "ds": 0, "es": 0, "ss": 0, "ip": 0, "d": 1, "eflags": 2},
+                "ram": [[0, 181], [1, 187], [2, 144]]},
+    "final": {"regs": {"ecx": 1432796040, "ip": 2, "eflags": 2}, "ram": []},
+    "idx": 1
+  },
+  {
+    "name": "mov dh, imm8 preserves the other EDX bytes",
+    "bytes": [182, 204],
+    "initial": {"regs": {"edx": 2578103244, "esp": 4096, "cs": 0, "ds": 0, "es": 0, "ss": 0, "ip": 0, "d": 1, "eflags": 2},
+                "ram": [[0, 182], [1, 204], [2, 144]]},
+    "final": {"regs": {"edx": 2578107596, "ip": 2, "eflags": 2}, "ram": []},
+    "idx": 2
+  },
+  {
+    "name": "mov bh, imm8 preserves the other EBX bytes",
+    "bytes": [183, 221],
+    "initial": {"regs": {"ebx": 3723427584, "esp": 4096, "cs": 0, "ds": 0, "es": 0, "ss": 0, "ip": 0, "d": 1, "eflags": 2},
+                "ram": [[0, 183], [1, 221], [2, 144]]},
+    "final": {"regs": {"ebx": 3723418880, "ip": 2, "eflags": 2}, "ram": []},
+    "idx": 3
+  }
+]
