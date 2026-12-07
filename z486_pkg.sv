@@ -369,9 +369,7 @@ typedef enum logic [1:0] {
     PREFIX_REP       = 2'b11   // F3
 } prefix_replock_t;
 
-// Optimizer-generated recipe lookup and entry-point-derived metadata.
-`include "ucode_recipes.svh"
-`include "recipe_rom.svh"
+// Legacy z486 1.x recipe includes removed in z486 (clean wide-CISC-uop ROMs).
 
 typedef enum logic [2:0] {
     PREFIX_NOSEG = 3'b000,

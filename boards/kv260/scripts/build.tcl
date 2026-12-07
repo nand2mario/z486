@@ -29,9 +29,9 @@ add_files -fileset constrs_1 -norecurse \
     [file join $board_dir constraints kv260.xdc]
 
 foreach image [list \
+        [file join $cpu_dir dispatch_op.hex] \
+        [file join $cpu_dir dispatch_grp.hex] \
         [file join $cpu_dir ucode.hex] \
-        [file join $cpu_dir pla_entry_rom.hex] \
-        [file join $cpu_dir pla_group_entry.hex] \
         [file join $cpu_dir x87 x87_ucode.mem] \
         [file join $cpu_dir boards firmware blink.hex]] {
     add_files -norecurse $image

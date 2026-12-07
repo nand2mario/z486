@@ -160,19 +160,20 @@ assign normal_cache_req = dcache_req_valid && !dcache_req_is_io &&
                         !dcache_req_is_inta && !dcache_req_is_vga_mem &&
                         !dcache_req_is_device_mmio &&
                         !x87_req_selected;
+wire use_norm_pr = normal_cache_req || dcache_req_preread_priority;
 wire dcache_cpu_req = fast_store_valid || normal_cache_req;
-wire [31:0] dcache_cpu_addr = fast_store_valid ? fast_store_phys_addr
-                                              : dcache_req_phys_addr;
-wire [31:0] dcache_cpu_wdata = fast_store_valid ? fast_store_wdata
-                                               : dcache_req_wdata;
-wire [3:0] dcache_cpu_be = fast_store_valid ? fast_store_be : dcache_req_be;
-wire dcache_cpu_write = fast_store_valid || dcache_req_write;
+wire [31:0] dcache_cpu_addr = normal_cache_req ? dcache_req_phys_addr
+                                               : fast_store_phys_addr;
+wire [31:0] dcache_cpu_wdata = normal_cache_req ? dcache_req_wdata
+                                                : fast_store_wdata;
+wire [3:0] dcache_cpu_be = normal_cache_req ? dcache_req_be : fast_store_be;
+wire dcache_cpu_write = use_norm_pr ? dcache_req_write : 1'b1;
 // WR_FAST already owns a translated physical address.  Its request must also
 // own the synchronous RAM preread; leaving the normal paging preread here
 // makes the following S_LOOKUP compare against an unrelated set.
-wire [11:0] dcache_cpu_preread_offset = fast_store_valid
-                                      ? fast_store_phys_addr[11:0]
-                                      : dcache_req_preread_offset;
+wire [11:0] dcache_cpu_preread_offset = use_norm_pr
+                                      ? dcache_req_preread_offset
+                                      : fast_store_phys_addr[11:0];
 wire dcache_cpu_preread_priority = fast_store_valid ||
                                    dcache_req_preread_priority;
 

@@ -13,9 +13,9 @@ set build_dir [file join $board_dir "build-cpu${suffix}"]
 set period_ns [expr {1000.0 / double($cpu_mhz)}]
 file mkdir $build_dir
 foreach image [list \
+        [file join $cpu_dir dispatch_op.hex] \
+        [file join $cpu_dir dispatch_grp.hex] \
         [file join $cpu_dir ucode.hex] \
-        [file join $cpu_dir pla_entry_rom.hex] \
-        [file join $cpu_dir pla_group_entry.hex] \
         [file join $cpu_dir x87 x87_ucode.mem]] {
     file copy -force $image [file join $build_dir [file tail $image]]
 }

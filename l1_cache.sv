@@ -194,6 +194,12 @@ reg [STOREQ_IDX_BITS-1:0] storeq_head;
 reg [STOREQ_IDX_BITS-1:0] storeq_tail;
 reg [STOREQ_CNT_BITS-1:0] storeq_count;
 reg        storeq_draining;
+// Flip-flop shadow of the newest store-queue entry so same-dword coalescing
+// never indexes the queue arrays or puts queue muxes onto ready/room cones.
+reg        sq_last_mergeable_r;
+reg [29:0] sq_last_addr_r;
+reg [31:0] sq_last_data_r;
+reg  [3:0] sq_last_be_r;
 
 wire storeq_full = (storeq_count == STOREQ_DEPTH_VALUE);
 wire storeq_empty = (storeq_count == {STOREQ_CNT_BITS{1'b0}});
@@ -391,9 +397,15 @@ wire [TAG_BITS-1:0] vipt_resolve_tag =
     vipt_resolve_phys_addr[TAG_MSB:TAG_LSB];
 // A probe that preread during a fill must not hit the way being refilled in
 // that set: its old tag stays valid until the last dword while the data RAM
-// already holds part of the new line (fill_probe_mask_r, set at the preread).
-reg  [3:0] fill_probe_mask_r;
-wire [3:0] vipt_hit_vec = ~fill_probe_mask_r & {
+// already holds part of the new line. Capture fill_set and fill_way from early
+// cache state on the preread and compare set bits in the resolve cycle so the
+// D2 issue-cycle EA cone never drives a set comparator here.
+reg  [SET_BITS-1:0] fill_probe_set_r;
+reg  [3:0]          fill_probe_way_mask_r;
+wire [3:0]          fill_probe_mask_eff =
+    (vipt_resolve_phys_addr[SET_MSB:SET_LSB] == fill_probe_set_r)
+    ? fill_probe_way_mask_r : 4'h0;
+wire [3:0] vipt_hit_vec = ~fill_probe_mask_eff & {
     rd_valid3_r && (rd_tag3_r == vipt_resolve_tag),
     rd_valid2_r && (rd_tag2_r == vipt_resolve_tag),
     rd_valid1_r && (rd_tag1_r == vipt_resolve_tag),
@@ -485,15 +497,15 @@ wire drain_issue_now = !storeq_empty && !storeq_draining && !mem_valid_r &&
                        !mem_busy && !drain_block_state;
 
 wire [STOREQ_IDX_BITS-1:0] storeq_prev = storeq_prev_idx(storeq_head);
-wire storeq_merge_lookup = !storeq_empty && storeq_valid[storeq_prev] &&
-                           (storeq_addr[storeq_prev] == req_addr_r[31:2]) &&
-                           !req_uncacheable_r &&
-                           !(storeq_prev == storeq_tail && storeq_draining);
+wire storeq_only_one = (storeq_count == STOREQ_CNT_BITS'(1));
+wire storeq_merge_lookup = sq_last_mergeable_r &&
+                           (sq_last_addr_r == req_addr_r[31:2]) &&
+                           !req_uncacheable_r;
 // The S_LOOKUP write merging into the very entry the drain is launching
 // this cycle: fold the incoming bytes into the launch latch too.
 wire storeq_merge_wr_now = (state == S_LOOKUP) && req_write_r &&
                            !req_protect_write_r && storeq_merge_lookup;
-wire drain_merge_now = storeq_merge_wr_now && (storeq_prev == storeq_tail);
+wire drain_merge_now = storeq_merge_wr_now && storeq_only_one;
 // Store-queue count after this cycle's enqueue, including a simultaneously
 // completing drain.  Drives the post-write ready_r so a full queue is seen
 // immediately despite the one-cycle-late enqueue.
@@ -502,22 +514,113 @@ wire [STOREQ_CNT_BITS-1:0] storeq_count_wr_next =
      storeq_merge_lookup ? (storeq_dequeuing ? storeq_count - 1'b1 : storeq_count)
                          : (storeq_dequeuing ? storeq_count : storeq_count + 1'b1);
 
-always_comb begin
-    lookup_forward_data = lookup_way_data;
-    fill_word_data = mem_dout;
-    bypass_forward_data = mem_dout;
-    wide_line_data = mem_line_dout;
+generate
+    if (STOREQ_DEPTH == 4) begin : gen_sq4_fwd
+        wire [1:0] sq_y0 = storeq_head - 2'd1;
+        wire [1:0] sq_y1 = storeq_head - 2'd2;
+        wire [1:0] sq_y2 = storeq_head - 2'd3;
 
-    // Oldest to youngest, so the youngest matching store's bytes win.
+        logic [3:0]  sq_req_slot_hit;
+        logic [3:0]  sq_fill_slot_hit;
+        logic [3:0]  sq_line_slot_hit;
+        logic [3:0]  sq_req_mask;
+        logic [31:0] sq_req_bytes;
+
+        always_comb begin
+            for (int s = 0; s < 4; s++) begin
+                sq_req_slot_hit[s]  = storeq_valid[s] && (storeq_addr[s] == req_addr_dw);
+                sq_fill_slot_hit[s] = storeq_valid[s] && (storeq_addr[s] == fill_addr_dw);
+                sq_line_slot_hit[s] = storeq_valid[s] && (storeq_addr[s][29:2] == req_addr_r[31:4]);
+            end
+
+            for (int b = 0; b < 4; b++) begin
+                logic [3:0] r_lane, f_lane;
+                logic [1:0] r_win,  f_win;
+                for (int s = 0; s < 4; s++) begin
+                    r_lane[s] = sq_req_slot_hit[s]  && storeq_be[s][b];
+                    f_lane[s] = sq_fill_slot_hit[s] && storeq_be[s][b];
+                end
+                r_win = r_lane[sq_y0] ? sq_y0 :
+                        r_lane[sq_y1] ? sq_y1 :
+                        r_lane[sq_y2] ? sq_y2 : storeq_head;
+                f_win = f_lane[sq_y0] ? sq_y0 :
+                        f_lane[sq_y1] ? sq_y1 :
+                        f_lane[sq_y2] ? sq_y2 : storeq_head;
+
+                sq_req_mask[b]          = |r_lane;
+                sq_req_bytes[8*b +: 8]  = storeq_data[r_win][8*b +: 8];
+                fill_word_data[8*b +: 8]= (|f_lane) ? storeq_data[f_win][8*b +: 8]
+                                                    : mem_dout[8*b +: 8];
+            end
+
+            lookup_forward_data = merge32(lookup_way_data, sq_req_bytes, sq_req_mask);
+            bypass_forward_data = merge32(mem_dout,        sq_req_bytes, sq_req_mask);
+
+            for (int w = 0; w < 4; w++) begin
+                for (int b = 0; b < 4; b++) begin
+                    logic [3:0] l_lane;
+                    logic [1:0] l_win;
+                    for (int s = 0; s < 4; s++)
+                        l_lane[s] = sq_line_slot_hit[s] &&
+                                    (storeq_addr[s][1:0] == 2'(w)) &&
+                                    storeq_be[s][b];
+                    l_win = l_lane[sq_y0] ? sq_y0 :
+                            l_lane[sq_y1] ? sq_y1 :
+                            l_lane[sq_y2] ? sq_y2 : storeq_head;
+                    wide_line_data[32*w + 8*b +: 8] =
+                        (|l_lane) ? storeq_data[l_win][8*b +: 8]
+                                  : mem_line_dout[32*w + 8*b +: 8];
+                end
+            end
+        end
+    end else begin : gen_sq_generic_fwd
+        always_comb begin
+            lookup_forward_data = lookup_way_data;
+            fill_word_data = mem_dout;
+            bypass_forward_data = mem_dout;
+            wide_line_data = mem_line_dout;
+            for (int k = 0; k < STOREQ_DEPTH; k++) begin
+                if (k < storeq_count) begin
+                    lookup_forward_data = forward_storeq_slot(lookup_forward_data, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_dw);
+                    fill_word_data = forward_storeq_slot(fill_word_data, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], fill_addr_dw);
+                    bypass_forward_data = forward_storeq_slot(bypass_forward_data, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_dw);
+                    wide_line_data = forward_storeq_line_slot(wide_line_data, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_r[31:4]);
+                end
+            end
+        end
+    end
+endgenerate
+
+// synthesis translate_off
+logic [31:0]  ref_lookup_fwd, ref_fill_fwd, ref_bypass_fwd;
+logic [127:0] ref_wide_fwd;
+always_comb begin
+    ref_lookup_fwd = lookup_way_data;
+    ref_fill_fwd   = mem_dout;
+    ref_bypass_fwd = mem_dout;
+    ref_wide_fwd   = mem_line_dout;
     for (int k = 0; k < STOREQ_DEPTH; k++) begin
         if (k < storeq_count) begin
-            lookup_forward_data = forward_storeq_slot(lookup_forward_data, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_dw);
-            fill_word_data = forward_storeq_slot(fill_word_data, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], fill_addr_dw);
-            bypass_forward_data = forward_storeq_slot(bypass_forward_data, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_dw);
-            wide_line_data = forward_storeq_line_slot(wide_line_data, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_r[31:4]);
+            ref_lookup_fwd = forward_storeq_slot(ref_lookup_fwd, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_dw);
+            ref_fill_fwd   = forward_storeq_slot(ref_fill_fwd,   storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], fill_addr_dw);
+            ref_bypass_fwd = forward_storeq_slot(ref_bypass_fwd, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_dw);
+            ref_wide_fwd   = forward_storeq_line_slot(ref_wide_fwd, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_r[31:4]);
         end
     end
 end
+always_ff @(posedge clk) begin
+    if (!reset) begin
+        if (lookup_read_hit_now && (lookup_forward_data !== ref_lookup_fwd))
+            $fatal(1, "SQ4 LOOKUP FWD MISMATCH: %08x vs %08x", lookup_forward_data, ref_lookup_fwd);
+        if ((state == S_FILL) && mem_resp_valid && (fill_word_data !== ref_fill_fwd))
+            $fatal(1, "SQ4 FILL FWD MISMATCH: %08x vs %08x", fill_word_data, ref_fill_fwd);
+        if ((state == S_BYPASS_WAIT) && mem_resp_valid && (bypass_forward_data !== ref_bypass_fwd))
+            $fatal(1, "SQ4 BYPASS FWD MISMATCH: %08x vs %08x", bypass_forward_data, ref_bypass_fwd);
+        if ((state == S_FILL) && wide_fill_install && (wide_line_data !== ref_wide_fwd))
+            $fatal(1, "SQ4 WIDE FWD MISMATCH");
+    end
+end
+// synthesis translate_on
 
 // Preread runs on every ready idle cycle, with no cpu_valid/TLB gating: when
 // no request is accepted the preread results are garbage that S_LOOKUP never
@@ -575,14 +678,34 @@ wire [1:0] data_write_way = data_store_write ? lookup_way : fill_way;
 
 always_ff @(posedge clk) begin
     if (reset) begin
-        fill_probe_mask_r <= 4'h0;
-        probe_in_fill_r <= 1'b0;
+        fill_probe_way_mask_r <= 4'h0;
+        fill_probe_set_r      <= {SET_BITS{1'b0}};
+        probe_in_fill_r       <= 1'b0;
     end else if (vipt_probe_fire) begin
-        fill_probe_mask_r <= (fill_probe_open && (vipt_probe_set == fill_set))
-                           ? (4'h1 << fill_way) : 4'h0;
-        probe_in_fill_r <= fill_probe_open;
+        fill_probe_way_mask_r <= fill_probe_open ? (4'h1 << fill_way) : 4'h0;
+        fill_probe_set_r      <= fill_set;
+        probe_in_fill_r       <= fill_probe_open;
+    end else if (idle_preread || lookup_wr_preread) begin
+        fill_probe_way_mask_r <= 4'h0;
+        probe_in_fill_r       <= 1'b0;
     end
 end
+
+// synthesis translate_off
+reg [3:0] ref_fill_probe_mask_r;
+always_ff @(posedge clk) begin
+    if (reset)
+        ref_fill_probe_mask_r <= 4'h0;
+    else if (vipt_probe_fire)
+        ref_fill_probe_mask_r <= (fill_probe_open && (vipt_probe_set == fill_set))
+                               ? (4'h1 << fill_way) : 4'h0;
+    else if (idle_preread || lookup_wr_preread)
+        ref_fill_probe_mask_r <= 4'h0;
+end
+always_ff @(posedge clk)
+    if (!reset && vipt_resolve_valid && (fill_probe_mask_eff !== ref_fill_probe_mask_r))
+        $fatal(1, "FILL PROBE MASK MISMATCH: %h vs %h", fill_probe_mask_eff, ref_fill_probe_mask_r);
+// synthesis translate_on
 
 always_ff @(posedge clk)
     probe_resolving_r <= !reset && vipt_probe_fire;
@@ -686,6 +809,10 @@ always_ff @(posedge clk) begin
         storeq_tail <= {STOREQ_IDX_BITS{1'b0}};
         storeq_count <= {STOREQ_CNT_BITS{1'b0}};
         storeq_draining <= 1'b0;
+        sq_last_mergeable_r <= 1'b0;
+        sq_last_addr_r <= 30'h0;
+        sq_last_data_r <= 32'h0;
+        sq_last_be_r   <= 4'h0;
         lookup_wr_room_r <= 1'b0;
         fill_requested <= 1'b0;
         fill_target_returned <= 1'b0;
@@ -724,12 +851,14 @@ always_ff @(posedge clk) begin
             // reach memory: latch the merged data/be, matching what the
             // storeq entry itself is updated to this cycle.
             mem_din_r <= drain_merge_now
-                       ? merge32(storeq_data[storeq_tail], req_din_r, req_be_r)
+                       ? merge32(sq_last_data_r, req_din_r, req_be_r)
                        : storeq_data[storeq_tail];
-            mem_be_r <= drain_merge_now ? (storeq_be[storeq_tail] | req_be_r)
+            mem_be_r <= drain_merge_now ? (sq_last_be_r | req_be_r)
                                         : storeq_be[storeq_tail];
             mem_burstcount_r <= 8'd1;
             storeq_draining <= 1'b1;
+            if (storeq_only_one)
+                sq_last_mergeable_r <= 1'b0;
         end
 
         case (state)
@@ -796,14 +925,20 @@ always_ff @(posedge clk) begin
                     // the TLB-gated accept.  All inputs are req_*_r registers.
                     if (storeq_merge_lookup) begin
                         // Same-DWORD coalescing: fold into the newest entry.
-                        storeq_data[storeq_prev] <= merge32(storeq_data[storeq_prev], req_din_r, req_be_r);
-                        storeq_be[storeq_prev] <= storeq_be[storeq_prev] | req_be_r;
+                        storeq_data[storeq_prev] <= merge32(sq_last_data_r, req_din_r, req_be_r);
+                        storeq_be[storeq_prev] <= sq_last_be_r | req_be_r;
+                        sq_last_data_r <= merge32(sq_last_data_r, req_din_r, req_be_r);
+                        sq_last_be_r   <= sq_last_be_r | req_be_r;
                     end else begin
                         storeq_addr[storeq_head] <= req_addr_r[31:2];
                         storeq_data[storeq_head] <= req_din_r;
                         storeq_be[storeq_head] <= req_be_r;
                         storeq_valid[storeq_head] <= 1'b1;
                         storeq_head <= storeq_next_idx(storeq_head);
+                        sq_last_mergeable_r <= 1'b1;
+                        sq_last_addr_r      <= req_addr_r[31:2];
+                        sq_last_data_r      <= req_din_r;
+                        sq_last_be_r        <= req_be_r;
                     end
                     storeq_count <= storeq_count_wr_next;
                     if (lookup_hit && !req_uncacheable_r) begin
@@ -939,6 +1074,18 @@ always_ff @(posedge clk) begin
     if (!reset && vipt_resolve_valid && state != S_IDLE && state != S_FILL &&
         !(state == S_LOOKUP && req_valid_r && req_write_r))
         $fatal(1, "VIPT resolve while cache is not idle");
+    if (!reset && (sq_last_mergeable_r !==
+                   (!storeq_empty && storeq_valid[storeq_prev] &&
+                    !(storeq_prev == storeq_tail && storeq_draining))))
+        $fatal(1, "L1 storeq shadow mergeable mismatch: shadow=%b ref=%b",
+               sq_last_mergeable_r,
+               (!storeq_empty && storeq_valid[storeq_prev] &&
+                !(storeq_prev == storeq_tail && storeq_draining)));
+    if (!reset && sq_last_mergeable_r &&
+        ((sq_last_addr_r !== storeq_addr[storeq_prev]) ||
+         (sq_last_data_r !== storeq_data[storeq_prev]) ||
+         (sq_last_be_r   !== storeq_be[storeq_prev])))
+        $fatal(1, "L1 storeq shadow payload mismatch");
 end
 // synthesis translate_on
 

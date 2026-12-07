@@ -47,6 +47,7 @@ module memory #(
     input      [31:0]  fast_store_wdata,
     output             fast_store_accepted,
     output             dcache_wr_ready,      // the L1 takes a direct store this cycle (registered)
+    output             dcache_stores_drained,
 
     // Non-owning hardwired-load preread. A miss is retried through the demand
     // request interface above; this port never starts a fill by itself.
@@ -115,7 +116,6 @@ wire dcache_mem_valid;
 wire dcache_mem_write;
 wire dcache_req_is_device_mmio;
 wire [31:0] dcache_req_phys_addr;
-wire dcache_stores_drained;
 wire [31:0] icache_mem_addr;
 wire [3:0] icache_mem_be;
 wire [7:0] icache_mem_burstcount;

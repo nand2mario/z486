@@ -117,6 +117,8 @@ z486 #(
 ) cpu (
     .clk(clk),
     .reset_n(reset_n),
+    .device_mmio_enable(1'b0),
+    .device_mmio_base(32'd0),
     .addr(cpu_addr),
     .be(cpu_be),
     .burstcount(cpu_burstcount),
@@ -149,6 +151,19 @@ z486 #(
     .dbg_pe(),
     .dbg_vm(),
     .dbg_x87_state(),
+    .hw_dbg_sel(5'd0),
+    .hw_dbg_data(),
+    .hw_dbg_issue_valid(),
+    .hw_dbg_issue_eip(),
+    .hw_dbg_issue_cs(),
+    .hw_dbg_uip(),
+    .hw_dbg_event_valid(),
+    .hw_dbg_event_vector(),
+    .hw_dbg_exc_valid(),
+    .hw_dbg_exc_vector(),
+    .hw_dbg_halted(),
+    .hw_dbg_fetch_valid(),
+    .hw_dbg_fetch_eip(),
     .triple_fault_reset(triple_fault)
 );
 

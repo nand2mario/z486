@@ -2,6 +2,7 @@
 // Bus Interface Unit
 // External bus arbitration, cycle types and response tracking for the caches, I/O and x87
 //
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE AREA; -name QII_AUTO_PACKED_REGISTERS NORMAL" *)
 module bus_unit
     import z486_pkg::*;
 #(

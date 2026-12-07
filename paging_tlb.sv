@@ -222,12 +222,6 @@ always_comb begin
     vipt_writable = vipt_tlb_q[3];
     vipt_user = vipt_tlb_q[2];
     vipt_dirty = vipt_tlb_q[1];
-    if (!vipt_match) begin
-        vipt_physical_addr = vipt_linear_r;
-        vipt_writable = 1'b0;
-        vipt_user = 1'b0;
-        vipt_dirty = 1'b0;
-    end
 end
 
 always_ff @(posedge clk) begin

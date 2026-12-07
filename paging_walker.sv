@@ -4,6 +4,7 @@
 //
 `timescale 1ns/1ns
 
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE AREA; -name QII_AUTO_PACKED_REGISTERS NORMAL" *)
 module paging_walker
     import z486_pkg::*;
 (

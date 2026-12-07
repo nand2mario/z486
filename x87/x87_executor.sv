@@ -3,6 +3,7 @@
 // Add, multiply and divide/square root datapaths with shared rounding; transcendental
 // operands are classified here and computed by x87_control's programs
 //
+(* altera_attribute = "-name QII_AUTO_PACKED_REGISTERS NORMAL" *)
 module x87_executor
     import x87_pkg::*, x87_ucode_pkg::*;
 (
@@ -77,7 +78,7 @@ logic round_sign;
 logic addsub_normalize_more;
 logic round_discarded;
 logic round_increment;
-logic [67:0] rounded_work;
+logic [53:0] rounded_work;
 logic [67:0] arithmetic_lhs;
 logic [67:0] arithmetic_rhs;
 logic arithmetic_subtract;
@@ -98,7 +99,9 @@ logic [55:0] mul_p10;
 logic [57:0] mul_p11;
 logic [52:0] mul_p01_core, mul_p10_core;
 logic [51:0] mul_p11_core;
-logic [29:0] mul_p01_tail, mul_p10_tail, mul_p11_cross;
+(* multstyle = "dsp" *) logic [29:0] mul_p01_tail, mul_p10_tail;
+(* multstyle = "dsp" *) logic [28:0] mul_p11_cross_a, mul_p11_cross_b;
+logic [29:0] mul_p11_cross;
 logic [5:0] mul_p11_top;
 logic [57:0] mul_p11_r;
 logic [28:0] mul_limb1_r;
@@ -108,6 +111,7 @@ logic [30:0] mul_limb2_sum;
 logic [31:0] mul_top_sum;
 logic [14:0] mul_exp_r;
 logic mul_result_sign_r;
+logic mul_low54_nz_r;
 // Divide and square root are non-restoring loops on the shared adder: WORK
 // holds the partial remainder P, pre-shifted for the next step (2P for divide,
 // 4P + the next radicand pair for square root). After a non-negative P the
@@ -145,13 +149,18 @@ assign round_sign = ((exec_op == X87_ARITH_DIV) ||
                   : arithmetic_op ? add_result_sign_r : operand.sign;
 assign addsub_normalize_more = (work_r[56:0] != 57'h0) &&
                                (work_r[56] || !work_r[55]);
+wire fild_shift_16     = (exec_op == X87_CONVERT_FILD) &&
+                         (uop.shift_route == X87_SHIFT_LEFT) &&
+                         (work_r[51:36] == 16'h0000);
+wire fist_shift_16     = (exec_op == X87_CONVERT_FIST) && (count_r >= 6'd16);
+wire addsub_shift_16   = (uop.engine == X87_ENGINE_ADDSUB_ALIGN) && (count_r >= 6'd16);
 assign fild_shift_four = (exec_op == X87_CONVERT_FILD) &&
                          (uop.shift_route == X87_SHIFT_LEFT) &&
                          (work_r[51:48] == 4'b0000);
-assign fist_shift_four = (exec_op == X87_CONVERT_FIST) &&
+assign fist_shift_four = (exec_op == X87_CONVERT_FIST) && !fist_shift_16 &&
                          (count_r >= 6'd4);
 assign addsub_shift_four =
-    (uop.engine == X87_ENGINE_ADDSUB_ALIGN) && (count_r >= 6'd4);
+    (uop.engine == X87_ENGINE_ADDSUB_ALIGN) && !addsub_shift_16 && (count_r >= 6'd4);
 assign work_shift_four = fild_shift_four || fist_shift_four;
 assign format_m32 = (exec_op == X87_CONVERT_FLD_M32) ||
                     (exec_op == X87_CONVERT_FST_M32);
@@ -180,9 +189,58 @@ always_comb begin
         default: round_increment = 1'b0;
     endcase
 end
+logic [67:0] prep_work_c;
+logic        prep_guard_c, prep_sticky_c, prep_inc_c;
+wire         is_prep_round_mul = (uop.alu_route == X87_ALU_PREP_ROUND_MUL);
+wire         is_prep_round_any = (uop.alu_route == X87_ALU_PREP_ROUND_ADDSUB) || is_prep_round_mul;
 always_comb begin
-    arithmetic_lhs = work_r;
-    arithmetic_rhs = {{67{1'b0}}, round_increment};
+    logic [52:0] norm_sig;
+    logic        norm_g, norm_r, norm_s, p_sign;
+    if (mul_product[111]) begin
+        norm_sig = mul_product[111:59];
+        norm_g   = mul_product[58];
+        norm_r   = mul_product[57];
+        norm_s   = (|mul_limb2_r[2:0]) || mul_low54_nz_r;
+    end else begin
+        norm_sig = mul_product[110:58];
+        norm_g   = mul_product[57];
+        norm_r   = mul_product[56];
+        norm_s   = (|mul_limb2_r[1:0]) || mul_low54_nz_r;
+    end
+    if (is_prep_round_mul) begin
+        p_sign = mul_result_sign_r;
+        if (precision_control == 2'b00) begin
+            prep_work_c   = {44'h0, norm_sig[52:29]};
+            prep_guard_c  = norm_sig[28];
+            prep_sticky_c = |norm_sig[27:0] || norm_g || norm_r || norm_s;
+        end else begin
+            prep_work_c   = {15'h0, norm_sig};
+            prep_guard_c  = norm_g;
+            prep_sticky_c = norm_r || norm_s;
+        end
+    end else begin
+        p_sign = add_result_sign_r;
+        if (precision_control == 2'b00) begin
+            prep_work_c   = {44'h0, work_r[55:32]};
+            prep_guard_c  = work_r[31];
+            prep_sticky_c = |work_r[30:0];
+        end else begin
+            prep_work_c   = {15'h0, work_r[55:3]};
+            prep_guard_c  = work_r[2];
+            prep_sticky_c = |work_r[1:0];
+        end
+    end
+    case (rounding_mode)
+        2'b00:   prep_inc_c = prep_guard_c && (prep_sticky_c || prep_work_c[0]);
+        2'b01:   prep_inc_c = p_sign && (prep_guard_c || prep_sticky_c);
+        2'b10:   prep_inc_c = !p_sign && (prep_guard_c || prep_sticky_c);
+        default: prep_inc_c = 1'b0;
+    endcase
+end
+
+always_comb begin
+    arithmetic_lhs = is_prep_round_any ? prep_work_c : work_r;
+    arithmetic_rhs = {{67{1'b0}}, is_prep_round_any ? prep_inc_c : round_increment};
     arithmetic_subtract = 1'b0;
     if (uop.alu_route == X87_ALU_CALCULATE_ADDSUB) begin
         arithmetic_lhs = {11'h0, 1'b0, work_r[55:0]};
@@ -199,28 +257,20 @@ end
 assign arithmetic_result = arithmetic_subtract
                          ? arithmetic_lhs - arithmetic_rhs
                          : arithmetic_lhs + arithmetic_rhs;
-assign rounded_work = arithmetic_result;
+assign rounded_work = work_r[53:0] + {53'd0, round_increment};
 
 assign mul_sig_a = {operand.sig, operand.guard_bit, operand.round_bit, operand.sticky_bit};
 assign mul_sig_b = {operand_b.sig, operand_b.guard_bit, operand_b.round_bit, operand_b.sticky_bit};
-// The original 53-bit multiplier used 27x27/27x26/26x27/26x26 DSP products.
-// Keep those shapes: a 29-bit upper limb otherwise spills into extra DSPs.
-// Its top three bits are cheap shift/add corrections, not extra multipliers.
-function automatic logic [29:0] mul_27x3(input logic [26:0] a,
-                                        input logic [2:0] b);
-    return ({30{b[0]}} & {3'd0, a}) +
-           ({30{b[1]}} & {2'd0, a, 1'b0}) +
-           ({30{b[2]}} & {1'd0, a, 2'd0});
-endfunction
 assign mul_p00 = mul_sig_a[26:0] * mul_sig_b[26:0];
 assign mul_p01_core = mul_sig_a[26:0] * mul_sig_b[52:27];
 assign mul_p10_core = mul_sig_a[52:27] * mul_sig_b[26:0];
 assign mul_p11_core = mul_sig_a[52:27] * mul_sig_b[52:27];
-assign mul_p01_tail = mul_27x3(mul_sig_a[26:0], mul_sig_b[55:53]);
-assign mul_p10_tail = mul_27x3(mul_sig_b[26:0], mul_sig_a[55:53]);
-assign mul_p11_cross = mul_27x3({1'b0, mul_sig_a[52:27]}, mul_sig_b[55:53]) +
-                        mul_27x3({1'b0, mul_sig_b[52:27]}, mul_sig_a[55:53]);
-assign mul_p11_top = 6'(mul_27x3({24'd0, mul_sig_a[55:53]}, mul_sig_b[55:53]));
+assign mul_p01_tail = mul_sig_a[26:0] * mul_sig_b[55:53];
+assign mul_p10_tail = mul_sig_b[26:0] * mul_sig_a[55:53];
+assign mul_p11_cross_a = mul_sig_a[52:27] * mul_sig_b[55:53];
+assign mul_p11_cross_b = mul_sig_b[52:27] * mul_sig_a[55:53];
+assign mul_p11_cross = {1'b0, mul_p11_cross_a} + {1'b0, mul_p11_cross_b};
+assign mul_p11_top = mul_sig_a[55:53] * mul_sig_b[55:53];
 assign mul_p01 = {3'd0, mul_p01_core} + {mul_p01_tail, 26'd0};
 assign mul_p10 = {3'd0, mul_p10_core} + {mul_p10_tail, 26'd0};
 assign mul_p11 = {6'd0, mul_p11_core} + {2'd0, mul_p11_cross, 26'd0} +
@@ -276,12 +326,13 @@ always_comb begin
     conditions[X87_COND_SPECIAL] = special_r;
     conditions[X87_COND_INTEGRAL] = integral_r;
     conditions[X87_COND_SUBUNIT] = subunit_r;
-    // A divide whose first quotient bit is set has its 56 bits one step early.
+    // A divide whose first quotient bit is set has its quotient bits one step early.
     conditions[X87_COND_COUNT_MORE] =
         ((uop.engine == X87_ENGINE_DIV_ITERATE) && divsqrt_lead_r)
         ? (count_r > 6'd2) :
-        (((exec_op == X87_CONVERT_FIST) && fist_shift_four) ||
-           addsub_shift_four)
+        (((exec_op == X87_CONVERT_FIST) && fist_shift_16) || addsub_shift_16)
+        ? (count_r > 6'd16) :
+        (((exec_op == X87_CONVERT_FIST) && fist_shift_four) || addsub_shift_four)
         ? (count_r > 6'd4) : (count_r > 6'd1);
     conditions[X87_COND_TRANSFER_READY] = 1'b1;
     conditions[X87_COND_ZERO] = zero_r;
@@ -566,6 +617,22 @@ always_ff @(posedge clk) begin
         end
 
         if (seq_exec_valid) begin
+            logic [3:0]  work_sel, res_sel;
+            logic        res_sign;
+            logic [1:0]  res_pi_k;
+            x87_reg_t    res_custom;
+            logic [63:0] fild_mag_v;
+            logic        shl_16_c, shl_4_c;
+
+            work_sel   = 4'd0;
+            res_sel    = 4'd0;
+            res_sign   = 1'b0;
+            res_pi_k   = 2'd0;
+            res_custom = '0;
+            fild_mag_v = 64'd0;
+            shl_16_c   = (uop.alu_route == X87_ALU_NORMALIZE_ADDSUB) ? (work_r[55:40] == 16'h0000) : fild_shift_16;
+            shl_4_c    = (uop.alu_route == X87_ALU_NORMALIZE_ADDSUB) ? (work_r[55:52] == 4'h0)     : work_shift_four;
+
             if (uop.flow == X87_FLOW_FINISH)
                 commit_action <= uop.commit;
 
@@ -573,23 +640,27 @@ always_ff @(posedge clk) begin
             // remaining legacy operation lane. The generator guarantees that
             // no operation selected in the same word also writes this state.
             case (uop.shift_route)
-                X87_SHIFT_LEFT:
-                    work_r <= work_shift_four ? work_r << 4 : work_r << 1;
-                X87_SHIFT_RIGHT:
-                    work_r <= work_shift_four ? work_r >> 4 : work_r >> 1;
+                X87_SHIFT_LEFT:  work_sel = 4'd1;
+                X87_SHIFT_RIGHT: work_sel = 4'd2;
                 default: ;
             endcase
 
             if ((uop.count == X87_COUNT_DEC) &&
                 (count_r != 6'd0))
                 count_r <= count_r -
-                    ((fist_shift_four || addsub_shift_four) ? 6'd4 : 6'd1);
+                    ((fist_shift_16 || addsub_shift_16) ? 6'd16 :
+                     (fist_shift_four || addsub_shift_four) ? 6'd4 : 6'd1);
 
             if ((uop.grs == X87_GRS_SHIFT) &&
                 (uop.shift_route == X87_SHIFT_RIGHT)) begin
                 if (uop.count == X87_COUNT_DEC) begin
-                    if (fist_shift_four && (count_r == 6'd4)) begin
-                        guard_r <= work_r[3];
+                    if (fist_shift_16 && (count_r == 6'd16)) begin
+                        guard_r  <= work_r[15];
+                        sticky_r <= sticky_r || |work_r[14:0];
+                    end else if (fist_shift_16) begin
+                        sticky_r <= sticky_r || |work_r[15:0];
+                    end else if (fist_shift_four && (count_r == 6'd4)) begin
+                        guard_r  <= work_r[3];
                         sticky_r <= sticky_r || |work_r[2:0];
                     end else if (fist_shift_four) begin
                         sticky_r <= sticky_r || |work_r[3:0];
@@ -628,7 +699,7 @@ always_ff @(posedge clk) begin
                                   (unbiased > 17'sd63));
                     shift_left_r <= unbiased > 17'sd52;
                     if (operand.class_id == X87_ZERO)
-                        work_r <= 68'h0;
+                        work_sel = 4'd3;
                 end
 
                 X87_CLASSIFY_FIST_RANGE: begin
@@ -676,27 +747,26 @@ always_ff @(posedge clk) begin
                                     is_signaling_nan(operand) ||
                                     is_signaling_nan(operand_b));
                     end else if (is_nan(operand) || is_nan(operand_b)) begin
-                        result_r <= is_nan(operand) ? quiet_nan(operand)
-                                                   : quiet_nan(operand_b);
+                        res_sel = is_nan(operand) ? 4'd6 : 4'd8;
                         invalid <= is_signaling_nan(operand) ||
                                    is_signaling_nan(operand_b);
                     end else if (is_infinity(operand) &&
                                  is_infinity(operand_b) &&
                                  (operand.sign != effective_b_sign)) begin
-                        result_r <= x87_indefinite();
+                        res_sel = 4'd1;
                         invalid <= 1'b1;
                     end else if (is_infinity(operand)) begin
-                        result_r <= operand;
+                        res_sel = 4'd5;
                     end else if (is_infinity(operand_b)) begin
-                        result_r <= effective_b;
+                        res_sel = 4'd7;
                     end else if (is_zero(operand) && is_zero(operand_b)) begin
-                        result_r <= x87_zero(
-                            (operand.sign == effective_b_sign)
-                                ? operand.sign : (rounding_mode == 2'b01));
+                        res_sel  = 4'd2;
+                        res_sign = (operand.sign == effective_b_sign)
+                                 ? operand.sign : (rounding_mode == 2'b01);
                     end else if (is_zero(operand)) begin
-                        result_r <= effective_b;
+                        res_sel = 4'd7;
                     end else if (is_zero(operand_b)) begin
-                        result_r <= operand;
+                        res_sel = 4'd5;
                     end else begin
                         direct_ready_r <= 1'b0;
                     end
@@ -705,23 +775,20 @@ always_ff @(posedge clk) begin
                 X87_CLASSIFY_MUL: begin
                     direct_ready_r <= 1'b1;
                     if (is_nan(operand) || is_nan(operand_b)) begin
-                        result_r <= is_nan(operand) ? quiet_nan(operand)
-                                                   : quiet_nan(operand_b);
+                        res_sel = is_nan(operand) ? 4'd6 : 4'd8;
                         invalid <= is_signaling_nan(operand) ||
                                    is_signaling_nan(operand_b);
                     end else if ((is_infinity(operand) && is_zero(operand_b)) ||
                                  (is_zero(operand) && is_infinity(operand_b))) begin
-                        result_r <= x87_indefinite();
+                        res_sel = 4'd1;
                         invalid <= 1'b1;
                     end else if (is_infinity(operand) ||
                                  is_infinity(operand_b)) begin
-                        result_r <= '0;
-                        result_r.sign <= operand.sign ^ operand_b.sign;
-                        result_r.exp <= 15'h7fff;
-                        result_r.sig <= {1'b1, 52'h0};
-                        result_r.class_id <= X87_INFINITY;
+                        res_sel  = 4'd3;
+                        res_sign = operand.sign ^ operand_b.sign;
                     end else if (is_zero(operand) || is_zero(operand_b)) begin
-                        result_r <= x87_zero(operand.sign ^ operand_b.sign);
+                        res_sel  = 4'd2;
+                        res_sign = operand.sign ^ operand_b.sign;
                     end else begin
                         direct_ready_r <= 1'b0;
                     end
@@ -734,42 +801,36 @@ always_ff @(posedge clk) begin
                     direct_ready_r <= 1'b1;
                     if (is_nan(operand) ||
                         (!square_root && is_nan(operand_b))) begin
-                        result_r <= is_nan(operand) ? quiet_nan(operand)
-                                                   : quiet_nan(operand_b);
+                        res_sel = is_nan(operand) ? 4'd6 : 4'd8;
                         invalid <= is_signaling_nan(operand) ||
                                    (!square_root &&
                                     is_signaling_nan(operand_b));
                     end else if (square_root) begin
                         if (operand.sign && !is_zero(operand)) begin
-                            result_r <= x87_indefinite();
+                            res_sel = 4'd1;
                             invalid <= 1'b1;
                         end else if (is_infinity(operand) ||
                                      is_zero(operand)) begin
-                            result_r <= operand;
+                            res_sel = 4'd5;
                         end else begin
                             direct_ready_r <= 1'b0;
                         end
                     end else if ((is_zero(operand) && is_zero(operand_b)) ||
                                  (is_infinity(operand) &&
                                   is_infinity(operand_b))) begin
-                        result_r <= x87_indefinite();
+                        res_sel = 4'd1;
                         invalid <= 1'b1;
                     end else if (is_zero(operand_b)) begin
-                        result_r <= '0;
-                        result_r.sign <= operand.sign ^ operand_b.sign;
-                        result_r.exp <= 15'h7fff;
-                        result_r.sig <= {1'b1, 52'h0};
-                        result_r.class_id <= X87_INFINITY;
+                        res_sel  = 4'd3;
+                        res_sign = operand.sign ^ operand_b.sign;
                         divide_by_zero <= is_finite(operand);
                     end else if (is_infinity(operand)) begin
-                        result_r <= '0;
-                        result_r.sign <= operand.sign ^ operand_b.sign;
-                        result_r.exp <= 15'h7fff;
-                        result_r.sig <= {1'b1, 52'h0};
-                        result_r.class_id <= X87_INFINITY;
+                        res_sel  = 4'd3;
+                        res_sign = operand.sign ^ operand_b.sign;
                     end else if (is_zero(operand) ||
                                  is_infinity(operand_b)) begin
-                        result_r <= x87_zero(operand.sign ^ operand_b.sign);
+                        res_sel  = 4'd2;
+                        res_sign = operand.sign ^ operand_b.sign;
                     end else begin
                         direct_ready_r <= 1'b0;
                     end
@@ -789,56 +850,66 @@ always_ff @(posedge clk) begin
                     // nearest 53-bit values; y's sign.
                     if (trans_atan2 &&
                         (is_nan(operand) || is_nan(operand_b))) begin
-                        result_r <= is_nan(operand) ? quiet_nan(operand)
-                                                   : quiet_nan(operand_b);
+                        res_sel = is_nan(operand) ? 4'd6 : 4'd8;
                         invalid <= is_signaling_nan(operand) ||
                                    is_signaling_nan(operand_b);
                     end else if (trans_atan2 &&
                                  ((operand.class_id == X87_EMPTY) ||
                                   (operand_b.class_id == X87_EMPTY))) begin
-                        result_r <= x87_indefinite();
+                        res_sel = 4'd1;
                         invalid <= 1'b1;
                     end else if (trans_atan2 && is_zero(operand)) begin
                         if (operand_b.sign) begin
-                            inexact <= 1'b1;
-                            result_r <= trans_pi_multiple(operand.sign, 2'd2);
+                            inexact  <= 1'b1;
+                            res_sel  = 4'd9;
+                            res_sign = operand.sign;
+                            res_pi_k = 2'd2;
                         end else begin
-                            result_r <= x87_zero(operand.sign);
+                            res_sel  = 4'd2;
+                            res_sign = operand.sign;
                         end
                     end else if (trans_atan2 && is_zero(operand_b)) begin
-                        inexact <= 1'b1;
-                        result_r <= trans_pi_multiple(operand.sign, 2'd1);
+                        inexact  <= 1'b1;
+                        res_sel  = 4'd9;
+                        res_sign = operand.sign;
+                        res_pi_k = 2'd1;
                     end else if (trans_atan2 && is_infinity(operand) &&
                                  is_infinity(operand_b)) begin
-                        inexact <= 1'b1;
-                        result_r <= trans_pi_multiple(operand.sign,
-                                                      operand_b.sign ? 2'd3 : 2'd0);
+                        inexact  <= 1'b1;
+                        res_sel  = 4'd9;
+                        res_sign = operand.sign;
+                        res_pi_k = operand_b.sign ? 2'd3 : 2'd0;
                     end else if (trans_atan2 && is_infinity(operand)) begin
-                        inexact <= 1'b1;
-                        result_r <= trans_pi_multiple(operand.sign, 2'd1);
+                        inexact  <= 1'b1;
+                        res_sel  = 4'd9;
+                        res_sign = operand.sign;
+                        res_pi_k = 2'd1;
                     end else if (trans_atan2 && is_infinity(operand_b)) begin
                         if (operand_b.sign) begin
-                            inexact <= 1'b1;
-                            result_r <= trans_pi_multiple(operand.sign, 2'd2);
+                            inexact  <= 1'b1;
+                            res_sel  = 4'd9;
+                            res_sign = operand.sign;
+                            res_pi_k = 2'd2;
                         end else begin
-                            result_r <= x87_zero(operand.sign);
+                            res_sel  = 4'd2;
+                            res_sign = operand.sign;
                         end
                     end else if (trans_atan2) begin
                         direct_ready_r <= 1'b0;
                     end else if (is_nan(operand)) begin
-                        result_r <= quiet_nan(operand);
+                        res_sel = 4'd6;
                         invalid <= is_signaling_nan(operand);
                     end else if (is_infinity(operand) ||
                                  (operand.class_id == X87_EMPTY)) begin
-                        result_r <= x87_indefinite();
+                        res_sel = 4'd1;
                         invalid <= 1'b1;
                     end else if (is_zero(operand)) begin
-                        result_r <= trans_cosine ? x87_one() : operand;
+                        res_sel = trans_cosine ? 4'd4 : 4'd5;
                     end else if (unbiased_exp >= 17'sd63) begin
-                        result_r <= operand;
+                        res_sel = 4'd5;
                         range_incomplete <= 1'b1;
                     end else if (unbiased_exp <= -17'sd27) begin
-                        result_r <= trans_cosine ? x87_one() : operand;
+                        res_sel = trans_cosine ? 4'd4 : 4'd5;
                         inexact <= 1'b1;
                     end else begin
                         direct_ready_r <= 1'b0;
@@ -849,126 +920,57 @@ always_ff @(posedge clk) begin
             endcase
 
             case (uop.engine)
-                X87_ENGINE_DIV_ITERATE:
-                    work_r <= arithmetic_result << 1;
+                X87_ENGINE_DIV_ITERATE,
                 X87_ENGINE_SQRT_ITERATE:
-                    work_r <= {arithmetic_result[65:0], sqrt_next_pair};
+                    work_sel = 4'd4;
                 default: ;
             endcase
 
             case (uop.alu_route)
                 X87_ALU_ROUND: begin
-                    work_r <= rounded_work;
+                    work_sel = 4'd5;
                     inexact <= round_discarded;
                     rounded_up <= round_increment;
                 end
 
                 X87_ALU_CALCULATE_ADDSUB:
-                    work_r <= arithmetic_result;
+                    work_sel = 4'd5;
 
                 X87_ALU_NORMALIZE_ADDSUB: begin
                     if (work_r[56:0] == 57'h0) begin
-                        result_r <= x87_zero(rounding_mode == 2'b01);
+                        res_sel  = 4'd2;
+                        res_sign = (rounding_mode == 2'b01);
                         direct_ready_r <= 1'b1;
                     end else if (work_r[56]) begin
-                        work_r <= {11'h0, 1'b0, work_r[56:2],
-                                   work_r[1] | work_r[0]};
+                        work_sel = 4'd6;
                     end else if (!work_r[55]) begin
-                        work_r <= (work_r[55:52] == 4'h0)
-                                ? work_r << 4 : work_r << 1;
+                        work_sel = 4'd1;
                     end
                 end
 
-                X87_ALU_PREP_ROUND_ADDSUB: begin
-                    logic [67:0] prepared_work;
-                    logic prepared_guard;
-                    logic prepared_sticky;
-                    logic prepared_increment;
-
-                    if (precision_control == 2'b00) begin
-                        prepared_work = {44'h0, work_r[55:32]};
-                        prepared_guard = work_r[31];
-                        prepared_sticky = |work_r[30:0];
-                    end else begin
-                        prepared_work = {15'h0, work_r[55:3]};
-                        prepared_guard = work_r[2];
-                        prepared_sticky = |work_r[1:0];
-                    end
-                    prepared_increment =
-                        (rounding_mode == 2'b00)
-                            ? prepared_guard &&
-                              (prepared_sticky || prepared_work[0])
-                            : directed_increment(
-                                add_result_sign_r, rounding_mode,
-                                prepared_guard || prepared_sticky);
-                    work_r <= prepared_work +
-                              {{67{1'b0}}, prepared_increment};
-                    guard_r <= prepared_guard;
-                    sticky_r <= prepared_sticky;
-                    inexact <= prepared_guard || prepared_sticky;
-                    rounded_up <= prepared_increment;
-                end
-
+                X87_ALU_PREP_ROUND_ADDSUB,
                 X87_ALU_PREP_ROUND_MUL: begin
-                    logic [52:0] normalized_sig;
-                    logic normalized_guard;
-                    logic normalized_round;
-                    logic normalized_sticky;
-                    logic [67:0] prepared_work;
-                    logic prepared_guard;
-                    logic prepared_sticky;
-                    logic prepared_increment;
-
-                    if (mul_product[111]) begin
-                        normalized_sig = mul_product[111:59];
-                        normalized_guard = mul_product[58];
-                        normalized_round = mul_product[57];
-                        normalized_sticky = |mul_product[56:0];
-                    end else begin
-                        normalized_sig = mul_product[110:58];
-                        normalized_guard = mul_product[57];
-                        normalized_round = mul_product[56];
-                        normalized_sticky = |mul_product[55:0];
-                    end
-
-                    round_r <= 1'b0;
-                    if (precision_control == 2'b00) begin
-                        prepared_work = {44'h0, normalized_sig[52:29]};
-                        prepared_guard = normalized_sig[28];
-                        prepared_sticky = |normalized_sig[27:0] ||
-                                          normalized_guard ||
-                                          normalized_round ||
-                                          normalized_sticky;
-                    end else begin
-                        prepared_work = {15'h0, normalized_sig};
-                        prepared_guard = normalized_guard;
-                        prepared_sticky = normalized_round ||
-                                          normalized_sticky;
-                    end
-                    prepared_increment =
-                        (rounding_mode == 2'b00)
-                            ? prepared_guard &&
-                              (prepared_sticky || prepared_work[0])
-                            : directed_increment(
-                                mul_result_sign_r, rounding_mode,
-                                prepared_guard || prepared_sticky);
-                    work_r <= prepared_work +
-                              {{67{1'b0}}, prepared_increment};
-                    guard_r <= prepared_guard;
-                    sticky_r <= prepared_sticky;
-                    inexact <= prepared_guard || prepared_sticky;
-                    rounded_up <= prepared_increment;
+                    if (uop.alu_route == X87_ALU_PREP_ROUND_MUL) round_r <= 1'b0;
+                    work_sel   = 4'd5;
+                    guard_r    <= prep_guard_c;
+                    sticky_r   <= prep_sticky_c;
+                    inexact    <= prep_guard_c || prep_sticky_c;
+                    rounded_up <= prep_inc_c;
                 end
 
                 X87_ALU_PREP_ROUND_DIVSQRT: begin
-                    round_r <= 1'b0;
+                    round_r  <= 1'b0;
+                    work_sel = 4'd7;
                     if (precision_control == 2'b00) begin
-                        work_r <= {44'h0, add_small_r[55:32]};
-                        guard_r <= add_small_r[31];
-                        sticky_r <= |add_small_r[30:0] ||
-                                    divsqrt_remainder_nonzero;
+                        if (exec_op == X87_ARITH_DIV) begin
+                            guard_r <= add_small_r[0];
+                            sticky_r <= divsqrt_remainder_nonzero;
+                        end else begin
+                            guard_r <= add_small_r[31];
+                            sticky_r <= |add_small_r[30:0] ||
+                                        divsqrt_remainder_nonzero;
+                        end
                     end else begin
-                        work_r <= {15'h0, add_small_r[55:3]};
                         guard_r <= add_small_r[2];
                         sticky_r <= |add_small_r[1:0] ||
                                     divsqrt_remainder_nonzero;
@@ -980,31 +982,25 @@ always_ff @(posedge clk) begin
 
             case (uop.pack)
                 X87_PACK_PACK_INTERNAL: begin
-                    result_r <= '0;
-                    result_r.sign <= operand.sign;
-                    // WORK may contain a carry after the restore shift.
-                    if (work_r[53]) begin
-                        result_r.exp <= operand.exp + 15'd1;
-                        result_r.sig <= {1'b1, 52'h0};
-                    end else begin
-                        result_r.exp <= operand.exp;
-                        result_r.sig <= work_r[52:0];
-                    end
-                    result_r.class_id <= X87_NORMAL;
+                    res_sel             = 4'd10;
+                    res_custom.sign     = operand.sign;
+                    res_custom.exp      = work_r[53] ? (operand.exp + 15'd1) : operand.exp;
+                    res_custom.sig      = work_r[53] ? {1'b1, 52'h0} : work_r[52:0];
+                    res_custom.class_id = X87_NORMAL;
                 end
 
                 X87_PACK_COPY_A:
-                    result_r <= operand;
+                    res_sel = 4'd5;
 
                 X87_PACK_ROUNDINT_SPECIAL: begin
                     if (operand.class_id == X87_NAN) begin
-                        result_r <= quiet_nan(operand);
+                        res_sel = 4'd6;
                         invalid <= is_signaling_nan(operand);
                     end else if ((operand.class_id == X87_INFINITY) ||
                                  (operand.class_id == X87_ZERO)) begin
-                        result_r <= operand;
+                        res_sel = 4'd5;
                     end else begin
-                        result_r <= x87_indefinite();
+                        res_sel = 4'd1;
                         invalid <= 1'b1;
                     end
                 end
@@ -1019,11 +1015,9 @@ always_ff @(posedge clk) begin
                     if (rounding_mode == 2'b00)
                         increment_to_one =
                             (unbiased_r == -17'sd1) && above_half;
-                    result_r <= increment_to_one ? x87_one()
-                                                 : x87_zero(operand.sign);
-                    if (increment_to_one)
-                        result_r.sign <= operand.sign;
-                    inexact <= 1'b1;
+                    res_sel    = increment_to_one ? 4'd4 : 4'd2;
+                    res_sign   = operand.sign;
+                    inexact    <= 1'b1;
                     rounded_up <= increment_to_one;
                 end
 
@@ -1145,100 +1139,72 @@ always_ff @(posedge clk) begin
                 end
 
                 X87_PACK_PACK_FLD_DENORMAL: begin
-                    result_r <= '0;
-                    result_r.sign <= format_m32 ? transfer_in[31]
-                                                : transfer_in[63];
-                    result_r.exp <= format_exp_r[14:0];
-                    result_r.sig <= work_r[52:0];
-                    result_r.class_id <= X87_DENORMAL;
+                    res_sel             = 4'd10;
+                    res_custom.sign     = format_m32 ? transfer_in[31] : transfer_in[63];
+                    res_custom.exp      = format_exp_r[14:0];
+                    res_custom.sig      = work_r[52:0];
+                    res_custom.class_id = X87_DENORMAL;
                 end
 
                 X87_PACK_PACK_FILD: begin
-                    result_r <= '0;
-                    result_r.sign <= input_sign_r;
-                    result_r.exp <= format_exp_r[14:0];
-                    result_r.sig <= work_r[52:0];
-                    result_r.guard_bit <= guard_r;
-                    result_r.round_bit <= round_r;
-                    result_r.sticky_bit <= sticky_r;
-                    result_r.class_id <= X87_NORMAL;
+                    res_sel               = 4'd10;
+                    res_custom.sign       = input_sign_r;
+                    res_custom.exp        = format_exp_r[14:0];
+                    res_custom.sig        = work_r[52:0];
+                    res_custom.guard_bit  = guard_r;
+                    res_custom.round_bit  = round_r;
+                    res_custom.sticky_bit = sticky_r;
+                    res_custom.class_id   = X87_NORMAL;
                 end
 
-                X87_PACK_PACK_ADDSUB: begin
-                    result_r <= '0;
-                    result_r.sign <= add_result_sign_r;
-                    result_r.class_id <= X87_NORMAL;
-                    if (precision_control == 2'b00) begin
-                        result_r.exp <= add_exp_r +
-                                        {{14{1'b0}}, work_r[24]};
-                        result_r.sig <= work_r[24]
-                                      ? {1'b1, 52'h0}
-                                      : {work_r[23:0], 29'h0};
-                    end else begin
-                        result_r.exp <= add_exp_r +
-                                        {{14{1'b0}}, work_r[53]};
-                        result_r.sig <= work_r[53]
-                                      ? {1'b1, 52'h0} : work_r[52:0];
-                    end
-                end
-
-                X87_PACK_PACK_MUL: begin
-                    result_r <= '0;
-                    result_r.sign <= mul_result_sign_r;
-                    result_r.class_id <= X87_NORMAL;
-                    if (precision_control == 2'b00) begin
-                        result_r.exp <= mul_exp_r +
-                                        {{14{1'b0}}, work_r[24]};
-                        result_r.sig <= work_r[24]
-                                      ? {1'b1, 52'h0}
-                                      : {work_r[23:0], 29'h0};
-                    end else begin
-                        result_r.exp <= mul_exp_r +
-                                        {{14{1'b0}}, work_r[53]};
-                        result_r.sig <= work_r[53]
-                                      ? {1'b1, 52'h0} : work_r[52:0];
-                    end
-                end
-
+                X87_PACK_PACK_ADDSUB,
+                X87_PACK_PACK_MUL,
                 X87_PACK_PACK_DIVSQRT: begin
-                    logic rounded_carry;
-                    logic signed [17:0] rounded_exp;
+                    logic               rounded_carry, p_sgn;
+                    logic signed [17:0] base_exp, rounded_exp;
+                    logic [52:0]        norm_sig;
 
-                    rounded_carry = (precision_control == 2'b00)
-                                  ? work_r[24] : work_r[53];
-                    rounded_exp =
-                        $signed({divsqrt_exp_r[16], divsqrt_exp_r}) +
-                        $signed({17'h0, rounded_carry});
-                    result_r <= '0;
-                    result_r.sign <= divsqrt_result_sign_r;
-                    inexact <= round_discarded;
-                    if (rounded_exp >= 18'sd32767) begin
-                        overflow <= 1'b1;
-                        inexact <= 1'b1;
-                        if (overflow_to_infinity(divsqrt_result_sign_r,
-                                                 rounding_mode)) begin
-                            result_r.exp <= 15'h7fff;
-                            result_r.sig <= {1'b1, 52'h0};
-                            result_r.class_id <= X87_INFINITY;
-                        end else begin
-                            result_r.exp <= 15'h7ffe;
-                            result_r.sig <= {53{1'b1}};
-                            result_r.class_id <= X87_NORMAL;
-                        end
-                    end else if (rounded_exp <= 0) begin
-                        result_r <= x87_zero(divsqrt_result_sign_r);
-                        underflow <= 1'b1;
-                        inexact <= 1'b1;
+                    rounded_carry = (precision_control == 2'b00) ? work_r[24] : work_r[53];
+                    norm_sig      = (precision_control == 2'b00)
+                                  ? (work_r[24] ? {1'b1, 52'h0} : {work_r[23:0], 29'h0})
+                                  : (work_r[53] ? {1'b1, 52'h0} : work_r[52:0]);
+                    if (uop.pack == X87_PACK_PACK_ADDSUB) begin
+                        p_sgn    = add_result_sign_r;
+                        base_exp = $signed({3'b000, add_exp_r});
+                    end else if (uop.pack == X87_PACK_PACK_MUL) begin
+                        p_sgn    = mul_result_sign_r;
+                        base_exp = $signed({3'b000, mul_exp_r});
                     end else begin
-                        result_r.exp <= rounded_exp[14:0];
-                        result_r.sig <= (precision_control == 2'b00)
-                                      ? (work_r[24]
-                                         ? {1'b1, 52'h0}
-                                         : {work_r[23:0], 29'h0})
-                                      : (work_r[53]
-                                         ? {1'b1, 52'h0}
-                                         : work_r[52:0]);
-                        result_r.class_id <= X87_NORMAL;
+                        p_sgn    = divsqrt_result_sign_r;
+                        base_exp = $signed({divsqrt_exp_r[16], divsqrt_exp_r});
+                        inexact <= round_discarded;
+                    end
+                    rounded_exp = base_exp + $signed({17'h0, rounded_carry});
+
+                    if ((uop.pack == X87_PACK_PACK_DIVSQRT) && (rounded_exp >= 18'sd32767)) begin
+                        overflow <= 1'b1;
+                        inexact  <= 1'b1;
+                        if (overflow_to_infinity(p_sgn, rounding_mode)) begin
+                            res_sel  = 4'd3;
+                            res_sign = p_sgn;
+                        end else begin
+                            res_sel             = 4'd10;
+                            res_custom.sign     = p_sgn;
+                            res_custom.exp      = 15'h7ffe;
+                            res_custom.sig      = {53{1'b1}};
+                            res_custom.class_id = X87_NORMAL;
+                        end
+                    end else if ((uop.pack == X87_PACK_PACK_DIVSQRT) && (rounded_exp <= 0)) begin
+                        res_sel   = 4'd2;
+                        res_sign  = p_sgn;
+                        underflow <= 1'b1;
+                        inexact   <= 1'b1;
+                    end else begin
+                        res_sel             = 4'd10;
+                        res_custom.sign     = p_sgn;
+                        res_custom.exp      = rounded_exp[14:0];
+                        res_custom.sig      = norm_sig;
+                        res_custom.class_id = X87_NORMAL;
                     end
                 end
 
@@ -1249,7 +1215,7 @@ always_ff @(posedge clk) begin
                 X87_PREPARE_LOAD_ROUNDINT: begin
                     count_r <= 6'(17'sd52 - unbiased_r);
                     restore_count_r <= 6'(17'sd52 - unbiased_r);
-                    work_r <= {15'h0, operand.sig};
+                    work_sel = 4'd8;
                     guard_r <= 1'b0;
                     sticky_r <= operand.guard_bit || operand.round_bit ||
                                 operand.sticky_bit;
@@ -1257,7 +1223,7 @@ always_ff @(posedge clk) begin
 
                 X87_PREPARE_LOAD_FIST: begin
                     logic signed [16:0] shift_count;
-                    work_r <= {15'h0, operand.sig};
+                    work_sel = 4'd8;
                     if (unbiased_r > 17'sd52) begin
                         shift_count = unbiased_r - 17'sd52;
                         count_r <= (shift_count > 17'sd63) ? 6'd63
@@ -1266,25 +1232,13 @@ always_ff @(posedge clk) begin
                         sticky_r <= operand.round_bit ||
                                     operand.sticky_bit;
                     end else begin
-                        // Align to the integer point in one step, as the
-                        // 4/1-bit loop would: guard takes the last bit shifted
-                        // out, sticky every bit below it. The count is then
-                        // zero and the right-shift loop is skipped.
-                        logic [5:0]  sc;
-                        logic [67:0] aligned_in;
-                        logic        lower_sticky;
+                        // Reuse the existing 4/1-bit right-shift loop (0x37).
                         shift_count = 17'sd52 - unbiased_r;
-                        sc = (shift_count > 17'sd54) ? 6'd54 : 6'(shift_count);
-                        aligned_in = {15'h0, operand.sig};
-                        lower_sticky = 1'b0;
-                        for (int b = 0; b < 54; b++)
-                            if ((b + 1) < int'(sc) && aligned_in[b]) lower_sticky = 1'b1;
-                        work_r <= aligned_in >> sc;
-                        count_r <= 6'd0;
-                        guard_r <= (sc != 6'd0) ? aligned_in[sc - 6'd1] : 1'b0;
+                        count_r <= (shift_count > 17'sd54) ? 6'd54 : 6'(shift_count);
+                        guard_r <= 1'b0;
                         sticky_r <= operand.guard_bit ||
                                     operand.round_bit ||
-                                    operand.sticky_bit || lower_sticky;
+                                    operand.sticky_bit;
                     end
                 end
 
@@ -1297,7 +1251,7 @@ always_ff @(posedge clk) begin
                     special_r <= (operand.class_id != X87_NORMAL) &&
                                  (operand.class_id != X87_DENORMAL);
                     if (format_m32 && (format_exp > 0)) begin
-                        work_r <= {44'h0, operand.sig[52:29]};
+                        work_sel = 4'd9;
                         count_r <= 6'd0;
                         guard_r <= operand.sig[28];
                         round_r <= 1'b0;
@@ -1306,14 +1260,14 @@ always_ff @(posedge clk) begin
                                     operand.round_bit ||
                                     operand.sticky_bit;
                     end else if (!format_m32 && (format_exp > 0)) begin
-                        work_r <= {15'h0, operand.sig};
+                        work_sel = 4'd8;
                         count_r <= 6'd0;
                         guard_r <= operand.guard_bit;
                         round_r <= 1'b0;
                         sticky_r <= operand.round_bit ||
                                     operand.sticky_bit;
                     end else begin
-                        work_r <= {15'h0, operand.sig};
+                        work_sel = 4'd8;
                         shift_count = (format_m32 ? 17'sd30 : 17'sd1) -
                                       format_exp;
                         count_r <= (shift_count > 17'sd54) ? 6'd54
@@ -1327,59 +1281,57 @@ always_ff @(posedge clk) begin
                 end
 
                 X87_PREPARE_FLD: begin
-                    result_r <= '0;
+                    res_sel        = 4'd10;
                     direct_ready_r <= 1'b1;
                     if (format_m32) begin
-                        result_r.sign <= transfer_in[31];
+                        res_custom.sign = transfer_in[31];
                         if (transfer_in[30:23] == 8'h00) begin
                             if (transfer_in[22:0] == 23'h0) begin
-                                result_r.class_id <= X87_ZERO;
+                                res_custom.class_id = X87_ZERO;
                             end else begin
-                                work_r <= {45'h0, transfer_in[22:0]};
+                                work_sel = 4'd10;
                                 format_exp_r <= 17'sd16286;
                                 direct_ready_r <= 1'b0;
                             end
                         end else if (transfer_in[30:23] == 8'hff) begin
-                            result_r.exp <= 15'h7fff;
-                            result_r.sig <= {
+                            res_custom.exp = 15'h7fff;
+                            res_custom.sig = {
                                 1'b1,
                                 transfer_in[22] || |transfer_in[21:0],
                                 transfer_in[21:0], 29'h0};
-                            result_r.class_id <= (transfer_in[22:0] == 23'h0)
-                                               ? X87_INFINITY : X87_NAN;
+                            res_custom.class_id = (transfer_in[22:0] == 23'h0)
+                                                ? X87_INFINITY : X87_NAN;
                             invalid <= (transfer_in[22:0] != 23'h0) &&
                                        !transfer_in[22];
                         end else begin
-                            result_r.exp <= {7'h0, transfer_in[30:23]} +
-                                            15'd16256;
-                            result_r.sig <= {1'b1, transfer_in[22:0], 29'h0};
-                            result_r.class_id <= X87_NORMAL;
+                            res_custom.exp = {7'h0, transfer_in[30:23]} + 15'd16256;
+                            res_custom.sig = {1'b1, transfer_in[22:0], 29'h0};
+                            res_custom.class_id = X87_NORMAL;
                         end
                     end else begin
-                        result_r.sign <= transfer_in[63];
+                        res_custom.sign = transfer_in[63];
                         if (transfer_in[62:52] == 11'h000) begin
                             if (transfer_in[51:0] == 52'h0) begin
-                                result_r.class_id <= X87_ZERO;
+                                res_custom.class_id = X87_ZERO;
                             end else begin
-                                work_r <= {16'h0, transfer_in[51:0]};
+                                work_sel = 4'd10;
                                 format_exp_r <= 17'sd15361;
                                 direct_ready_r <= 1'b0;
                             end
                         end else if (transfer_in[62:52] == 11'h7ff) begin
-                            result_r.exp <= 15'h7fff;
-                            result_r.sig <= {
+                            res_custom.exp = 15'h7fff;
+                            res_custom.sig = {
                                 1'b1,
                                 transfer_in[51] || |transfer_in[50:0],
                                 transfer_in[50:0]};
-                            result_r.class_id <= (transfer_in[51:0] == 52'h0)
-                                               ? X87_INFINITY : X87_NAN;
+                            res_custom.class_id = (transfer_in[51:0] == 52'h0)
+                                                ? X87_INFINITY : X87_NAN;
                             invalid <= (transfer_in[51:0] != 52'h0) &&
                                        !transfer_in[51];
                         end else begin
-                            result_r.exp <= {4'h0, transfer_in[62:52]} +
-                                            15'd15360;
-                            result_r.sig <= {1'b1, transfer_in[51:0]};
-                            result_r.class_id <= X87_NORMAL;
+                            res_custom.exp = {4'h0, transfer_in[62:52]} + 15'd15360;
+                            res_custom.sig = {1'b1, transfer_in[51:0]};
+                            res_custom.class_id = X87_NORMAL;
                         end
                     end
                 end
@@ -1387,27 +1339,17 @@ always_ff @(posedge clk) begin
                 X87_PREPARE_FILD: begin
                     logic signed [63:0] signed_input;
                     logic [63:0] magnitude;
-                    logic [5:0]  lead;      // left shift that puts the MSB at bit 52
                     signed_input = sized_integer(transfer_in, integer_size);
                     magnitude = signed_input[63] ? (~signed_input + 64'd1)
                                                  : signed_input;
-                    // An integer below 2^52 normalizes exactly by a left shift:
-                    // do it here, in one step, instead of the 4/1-bit loop
-                    // (the loop then has nothing to do and is skipped).
-                    lead = 6'd0;
-                    for (int b = 0; b <= 52; b++)
-                        if (magnitude[b]) lead = 6'(52 - b);
-                    result_r <= x87_zero(1'b0);
+                    fild_mag_v = magnitude;
+                    res_sel = 4'd2;
+                    res_sign = 1'b0;
                     direct_ready_r <= signed_input == 0;
                     shift_right_r <= |magnitude[63:53];
-                    shift_left_r <= 1'b0;
-                    if ((magnitude != 0) && !(|magnitude[63:52])) begin
-                        work_r <= {4'h0, magnitude << lead};
-                        format_exp_r <= 17'sd16435 - 17'(lead);
-                    end else begin
-                        work_r <= {4'h0, magnitude};
-                        format_exp_r <= 17'sd16435;
-                    end
+                    shift_left_r <= (magnitude != 0) && !(|magnitude[63:52]);
+                    work_sel = 4'd11;
+                    format_exp_r <= 17'sd16435;
                     guard_r <= 1'b0;
                     round_r <= 1'b0;
                     sticky_r <= 1'b0;
@@ -1424,7 +1366,8 @@ always_ff @(posedge clk) begin
 
                 X87_STATE_FORMAT_EXP_DEC: begin
                     format_exp_r <= format_exp_r -
-                                    (fild_shift_four ? 17'sd4 : 17'sd1);
+                                    (fild_shift_16 ? 17'sd16 :
+                                     fild_shift_four ? 17'sd4 : 17'sd1);
                 end
 
                 X87_STATE_FORMAT_EXP_INC: begin
@@ -1437,16 +1380,10 @@ always_ff @(posedge clk) begin
             case (uop.prepare)
                 X87_PREPARE_ADDSUB: begin
                     logic [14:0] exponent_delta;
-
+                    work_sel = 4'd12;
                     if (operand_magnitude != 2'd1) begin
-                        work_r <= {12'h0, operand.sig,
-                                   operand.guard_bit, operand.round_bit,
-                                   operand.sticky_bit};
                         exponent_delta = operand.exp - operand_b.exp;
                     end else begin
-                        work_r <= {12'h0, operand_b.sig,
-                                   operand_b.guard_bit, operand_b.round_bit,
-                                   operand_b.sticky_bit};
                         exponent_delta = operand_b.exp - operand.exp;
                     end
                     if (exponent_delta >= 15'd56) begin
@@ -1461,17 +1398,63 @@ always_ff @(posedge clk) begin
                 end
 
                 X87_PREPARE_DIV: begin
-                    count_r <= 6'd57;
-                    work_r <= {15'h0, operand.sig};
+                    count_r <= (precision_control == 2'b00) ? 6'd26 : 6'd57;
+                    work_sel = 4'd8;
                 end
 
                 X87_PREPARE_SQRT: begin
                     count_r <= 6'd56;
-                    work_r <= {66'h0, operand.exp[0] ? {1'b0, operand.sig[52]}
-                                                     : operand.sig[52:51]};
+                    work_sel = 4'd13;
                 end
 
                 default: begin end
+            endcase
+
+            case (work_sel)
+                4'd1:  work_r <= shl_16_c ? (work_r << 16) : (shl_4_c ? (work_r << 4) : (work_r << 1));
+                4'd2:  work_r <= fist_shift_16 ? (work_r >> 16) : (work_shift_four ? (work_r >> 4) : (work_r >> 1));
+                4'd3:  work_r <= 68'h0;
+                4'd4:  work_r <= (uop.engine == X87_ENGINE_DIV_ITERATE)
+                               ? (arithmetic_result << 1)
+                               : {arithmetic_result[65:0], sqrt_next_pair};
+                4'd5:  work_r <= arithmetic_result;
+                4'd6:  work_r <= {11'h0, 1'b0, work_r[56:2], work_r[1] | work_r[0]};
+                4'd7:  work_r <= (precision_control == 2'b00)
+                               ? ((exec_op == X87_ARITH_DIV) ? {44'h0, add_small_r[24:1]} : {44'h0, add_small_r[55:32]})
+                               : {15'h0, add_small_r[55:3]};
+                4'd8:  work_r <= {15'h0, operand.sig};
+                4'd9:  work_r <= {44'h0, operand.sig[52:29]};
+                4'd10: work_r <= format_m32 ? {45'h0, transfer_in[22:0]} : {16'h0, transfer_in[51:0]};
+                4'd11: work_r <= {4'h0, fild_mag_v};
+                4'd12: work_r <= {12'h0, (operand_magnitude != 2'd1)
+                                       ? {operand.sig, operand.guard_bit, operand.round_bit, operand.sticky_bit}
+                                       : {operand_b.sig, operand_b.guard_bit, operand_b.round_bit, operand_b.sticky_bit}};
+                4'd13: work_r <= {66'h0, operand.exp[0] ? {1'b0, operand.sig[52]} : operand.sig[52:51]};
+                default: ;
+            endcase
+
+            case (res_sel)
+                4'd1:  result_r <= x87_indefinite();
+                4'd2:  result_r <= x87_zero(res_sign);
+                4'd3:  result_r <= x87_infinity(res_sign);
+                4'd4: begin
+                    x87_reg_t one_v;
+                    one_v      = x87_one();
+                    one_v.sign = res_sign;
+                    result_r   <= one_v;
+                end
+                4'd5:  result_r <= operand;
+                4'd6:  result_r <= quiet_nan(operand);
+                4'd7: begin
+                    x87_reg_t eb_v;
+                    eb_v      = operand_b;
+                    eb_v.sign = effective_b_sign;
+                    result_r  <= eb_v;
+                end
+                4'd8:  result_r <= quiet_nan(operand_b);
+                4'd9:  result_r <= trans_pi_multiple(res_sign, res_pi_k);
+                4'd10: result_r <= res_custom;
+                default: ;
             endcase
         end
     end
@@ -1488,12 +1471,12 @@ always_ff @(posedge clk) begin
     end else if (seq_exec_valid) begin
         if ((uop.engine == X87_ENGINE_ADDSUB_ALIGN) &&
             (count_r != 6'd0)) begin
-            if (addsub_shift_four)
-                add_small_r <= {4'b0, add_small_r[55:5],
-                                |add_small_r[4:0]};
+            if (addsub_shift_16)
+                add_small_r <= {16'd0, add_small_r[55:17], |add_small_r[16:0]};
+            else if (addsub_shift_four)
+                add_small_r <= {4'b0, add_small_r[55:5], |add_small_r[4:0]};
             else
-                add_small_r <= {1'b0, add_small_r[55:2],
-                                add_small_r[1] | add_small_r[0]};
+                add_small_r <= {1'b0, add_small_r[55:2], add_small_r[1] | add_small_r[0]};
         end
 
         if (uop.alu_route == X87_ALU_NORMALIZE_ADDSUB) begin
@@ -1501,7 +1484,8 @@ always_ff @(posedge clk) begin
                 add_exp_r <= add_exp_r + 15'd1;
             else if ((work_r[56:0] != 57'h0) && !work_r[55])
                 add_exp_r <= add_exp_r -
-                    ((work_r[55:52] == 4'h0) ? 15'd4 : 15'd1);
+                    ((work_r[55:40] == 16'h0000) ? 15'd16 :
+                     (work_r[55:52] == 4'h0)     ? 15'd4  : 15'd1);
         end
 
         if (divsqrt_iterate)
@@ -1577,7 +1561,8 @@ always_ff @(posedge clk) begin
                                        ? operand.sign
                                        : operand.sign ^ operand_b.sign;
 
-            if ((uop.engine == X87_ENGINE_DIV_ITERATE) && (count_r == 6'd57))
+            if ((uop.engine == X87_ENGINE_DIV_ITERATE) &&
+                (count_r == ((precision_control == 2'b00) ? 6'd26 : 6'd57)))
                 divsqrt_lead_r <= divsqrt_next_bit;
 
             case (uop.prepare)
@@ -1624,6 +1609,7 @@ always_ff @(posedge clk) begin
         mul_limb2_r <= 31'h0;
         mul_exp_r <= 15'h0;
         mul_result_sign_r <= 1'b0;
+        mul_low54_nz_r <= 1'b0;
     end else if (seq_exec_valid) begin
         if (uop.classify == X87_CLASSIFY_MUL)
             mul_result_sign_r <= operand.sign ^ operand_b.sign;
@@ -1644,6 +1630,7 @@ always_ff @(posedge clk) begin
             mul_p11_r <= mul_p11;
             mul_exp_r <= operand.exp + operand_b.exp - 15'h3fff;
             mul_limb1_r <= mul_limb1_sum;
+            mul_low54_nz_r <= (|mul_limb1_sum[26:0]) || (|mul_p00[26:0]);
         end
     end
 end

@@ -1,0 +1,547 @@
+//
+// z486 Prefetch Queue (32B) + 512-Entry M10K BTB + 4-Entry RSB + 2-Line Loop Cache
+// Optimized for Cyclone V Fmax (flat 4-level barrel-aligned refill, 0 FF arrays in BTB).
+//
+`include "z486_platform.svh"
+`include "z486_types.svh"
+
+(* altera_attribute = "-name QII_AUTO_PACKED_REGISTERS NORMAL" *)
+module z486_btb_pf (
+    input  logic         clk,
+    input  logic         reset_n,
+
+    // Segment & coherence context
+    input  logic [31:0]  cs_base,
+    input  logic [31:0]  cs_limit,
+    input  logic         ic_inv_all,          // TLB flush / INVLPG / CR0.PG change
+    input  logic         pf_hold,             // Hold new icache launches while CS/PM transition is in flight
+
+    // EX authoritative flush (mispredict, far branch, exception, interrupt, SMC)
+    input  logic         ex_flush_valid,
+    input  logic [31:0]  ex_flush_eip,
+    input  logic         ex_flush_wait_drain, // Hold fetch until store queue drains on SMC
+    input  logic         stores_drained,
+
+    // EX branch resolution -> BTB update
+    input  logic         ex_br_valid,
+    input  logic [31:0]  ex_br_eip,
+    input  logic         ex_br_taken,
+    input  logic         ex_br_is_ind,
+    input  logic [31:0]  ex_br_tgt,
+    input  logic [1:0]   ex_br_old_ctr,
+
+    // D1 speculative branch redirect + RSB push/pop
+    input  logic         d1_consume_valid,
+    input  logic [3:0]   d1_consume_len,      // 1..15 bytes consumed from ibuf
+    input  logic         d1_redirect_valid,   // D1 predicted taken branch (JMP/CALL/RET/Jcc)
+    input  logic [31:0]  d1_redirect_eip,
+    input  logic [3:0]   d1_redirect_lane4,
+    input  logic         d1_rsb_push,
+    input  logic [31:0]  d1_rsb_push_eip,
+    input  logic         d1_rsb_pop,
+
+    // Self-modifying code snoop from EX commits + fast pure-FF page guard for D2 chaining
+    input  logic         smc_wr_valid,
+    input  logic [31:0]  smc_wr_lin,
+    input  logic [3:0]   smc_wr_bytes,
+    output logic         smc_hit_out,
+    input  logic         ex_store_blk_valid,
+    input  logic [25:0]  ex_store_blk_in,
+    output logic         smc_chain_guard_out,
+
+    // Output 12-byte window + precomputed prefix flags to D1
+    output logic [5:0]   ibuf_count,          // 0..32 valid entries in queue
+    output logic [31:0]  d1_eip_out,          // Architectural EIP of ibuf_bytes[0]
+    output logic [7:0]   ibuf_bytes [0:11],
+    output logic         ibuf_b0_is_pfx,      // Registered predecode of is_pfx(ibuf_bytes[0])
+    output logic         ibuf_b1_is_pfx,      // Registered predecode of is_pfx(ibuf_bytes[1])
+    output logic         ibuf_fault_valid,    // 1 if tail byte [ibuf_count-1] is a fetch fault marker
+    output logic [1:0]   ibuf_fault_kind,     // 1=#GP(0) CS limit, 2=#PF
+    output logic [31:0]  ibuf_pf_lin,
+    output logic [2:0]   ibuf_pf_code,
+
+    // BTB & RSB prediction outputs aligned with d1_eip_out
+    output logic         btb_hit_out,
+    output logic         btb_take_out,
+    output logic [1:0]   btb_ctr_out,
+    output logic         btb_ind_valid_out,
+    output logic [31:0]  btb_ind_tgt_out,
+    output logic         rsb_valid_out,
+    output logic [31:0]  rsb_tgt_out,
+
+    // Instruction cache / MMU line fetch interface
+    output logic         pf_ic_req,
+    output logic [31:0]  pf_ic_lin,
+    input  logic         pf_ic_accepted,
+    input  logic         pf_ic_done,
+    input  logic         pf_ic_pfault,
+    input  logic [2:0]   pf_ic_pfcode,
+    input  logic [127:0] pf_ic_line
+);
+
+    // -------------------------------------------------------------------------
+    // 512-Entry Synchronous M10K BTB (zero FF valid/ctr arrays; 9-bit init sweep)
+    // Entry [41:0] = {valid(1), ind_v(1), tag[5:0], ctr[1:0], tgt[31:0]}
+    // -------------------------------------------------------------------------
+    `Z486_BLOCK_RAM_NO_RW_CHECK reg [41:0] btb_mem [0:511];
+    logic [41:0] btb_q;
+    logic [8:0]  btb_rd_idx;
+
+    logic        btb_init_done;
+    logic [8:0]  btb_init_idx;
+
+    always_ff @(posedge clk or negedge reset_n) begin
+        if (!reset_n) begin
+            btb_init_done <= 1'b0;
+            btb_init_idx  <= 9'd0;
+        end else if (!btb_init_done) begin
+            btb_init_idx <= btb_init_idx + 9'd1;
+            if (btb_init_idx == 9'h1FF) btb_init_done <= 1'b1;
+        end
+    end
+
+    wire [8:0] ex_btb_idx = ex_br_eip[8:0];
+    wire [5:0] ex_btb_tag = ex_br_eip[14:9] ^ ex_br_eip[20:15];
+    wire [1:0] ex_new_ctr = ex_br_taken
+                          ? ((ex_br_old_ctr == 2'd3) ? 2'd3 : (ex_br_old_ctr + 2'd1))
+                          : ((ex_br_old_ctr == 2'd0) ? 2'd0 : (ex_br_old_ctr - 2'd1));
+
+    wire        btb_we    = !btb_init_done || ex_br_valid;
+    wire [8:0]  btb_waddr = !btb_init_done ? btb_init_idx : ex_btb_idx;
+    wire [41:0] btb_wdata = !btb_init_done ? 42'd0
+                                           : {1'b1, ex_br_is_ind, ex_btb_tag, ex_new_ctr, ex_br_tgt};
+
+    // -------------------------------------------------------------------------
+    // 4-Entry Return Stack Buffer (RSB)
+    // -------------------------------------------------------------------------
+    logic [31:0] rsb_stk [0:3];
+    logic [1:0]  rsb_sp;
+    logic [2:0]  rsb_cnt;
+    logic        rsb_push_q;
+    logic [31:0] rsb_push_eip_q;
+
+    wire [1:0] rsb_top_idx = rsb_sp - 2'd1;
+    assign rsb_valid_out = rsb_push_q || (rsb_cnt != 3'd0);
+    assign rsb_tgt_out   = rsb_push_q ? rsb_push_eip_q : rsb_stk[rsb_top_idx];
+
+    // -------------------------------------------------------------------------
+    // 32-Byte Circular Ring Instruction Buffer (decouples D1 consume from q_data!)
+    // -------------------------------------------------------------------------
+    function automatic logic is_pfx_or_0f(input logic [7:0] b);
+        begin
+            case (b)
+                8'h0F, 8'h26, 8'h2E, 8'h36, 8'h3E, 8'h64, 8'h65,
+                8'h66, 8'h67, 8'hF0, 8'hF2, 8'hF3: is_pfx_or_0f = 1'b1;
+                default:                           is_pfx_or_0f = 1'b0;
+            endcase
+        end
+    endfunction
+
+    logic [7:0]  q_data   [0:31];
+    logic [31:0] q_is_pfx;
+    logic [1:0]  slot_v;
+    logic [27:0] slot_eip_hi [0:1];
+    logic        slot_seq_01_r;
+    logic        slot_seq_10_r;
+    (* preserve *) logic [4:0] rd_ptr;
+    (* preserve, maxfan = 12 *) logic [4:0] rd_ptr_d1;
+    logic [4:0] wr_ptr;
+    wire d1_cons_f    /* synthesis keep */ = d1_consume_valid;
+    wire d1_cons_eip  /* synthesis keep */ = d1_consume_valid;
+    wire d1_cons_btb  /* synthesis keep */ = d1_consume_valid;
+    wire d1_redir_f   /* synthesis keep */ = d1_redirect_valid;
+    wire d1_redir_eip /* synthesis keep */ = d1_redirect_valid;
+    wire d1_redir_btb /* synthesis keep */ = d1_redirect_valid;
+    logic [5:0]  q_cnt;
+    logic [31:0] pf_eip;
+    logic [31:0] d1_eip;
+    logic        fault_stopped;
+    logic [1:0]  fault_kind_r;
+    logic        wait_smc_drain;
+
+    logic        req_inflight;
+    logic        req_mmu_owned;
+    logic        req_discard;
+    logic [31:0] req_eip_lat;
+    logic [31:0] req_lin_lat;
+    logic [31:0] pf_fault_lin_r;
+    logic [2:0]  pf_fault_code_r;
+
+    assign ibuf_count       = q_cnt;
+    assign d1_eip_out       = d1_eip;
+    assign ibuf_fault_valid = fault_stopped;
+    assign ibuf_fault_kind  = fault_kind_r;
+    assign ibuf_pf_lin      = pf_fault_lin_r;
+    assign ibuf_pf_code     = pf_fault_code_r;
+
+    // Dedicated low-fanout rd_ptr_d1 feeds critical D1 bytes [0..3] & prefix flags; rd_ptr feeds disp/imm [4..11]
+    logic [7:0] rd_s1_d1 [0:6];
+    logic [7:0] rd_s1_hi [0:14];
+    always_comb begin
+        for (int i = 0; i < 7; i++) begin
+            logic [2:0] blk3;
+            blk3        = rd_ptr_d1[4:2] + 3'(i >> 2);
+            rd_s1_d1[i] = q_data[{blk3, 2'(i & 3)}];
+        end
+        for (int i = 4; i < 15; i++) begin
+            logic [2:0] blk3;
+            blk3        = rd_ptr[4:2] + 3'(i >> 2);
+            rd_s1_hi[i] = q_data[{blk3, 2'(i & 3)}];
+        end
+        for (int k = 0; k < 4; k++) begin
+            ibuf_bytes[k] = rd_s1_d1[k + {30'd0, rd_ptr_d1[1:0]}];
+        end
+        for (int k = 4; k < 12; k++) begin
+            ibuf_bytes[k] = rd_s1_hi[k + {30'd0, rd_ptr[1:0]}];
+        end
+    end
+    wire [4:0] rd_ptr_p1 = rd_ptr_d1 + 5'd1;
+    assign ibuf_b0_is_pfx = q_is_pfx[rd_ptr_d1];
+    assign ibuf_b1_is_pfx = q_is_pfx[rd_ptr_p1];
+
+    // Carry-select next D1 EIP + dedicated 9-bit BTB index adder (decoupled from 32-bit EIP carry!)
+    wire [27:0] d1_eip_hi_inc = d1_eip[31:4] + 28'd1;
+    wire [4:0]  d1_eip_lo_sum = {1'b0, d1_eip[3:0]} + {1'b0, d1_consume_len};
+    wire [31:0] d1_seq_eip    = {d1_eip_lo_sum[4] ? d1_eip_hi_inc : d1_eip[31:4], d1_eip_lo_sum[3:0]};
+    wire [8:0]  d1_seq_btb9   = d1_eip[8:0] + {5'd0, d1_consume_len};
+    assign btb_rd_idx         = ex_flush_valid ? ex_flush_eip[8:0] :
+                                d1_redir_btb   ? d1_redirect_eip[8:0] :
+                                d1_cons_btb    ? d1_seq_btb9 :
+                                                 d1_eip[8:0];
+
+    always_ff @(posedge clk) begin
+        if (btb_we) btb_mem[btb_waddr] <= btb_wdata;
+        btb_q <= btb_mem[btb_rd_idx];
+    end
+
+    wire [5:0] d1_btb_tag    = d1_eip[14:9] ^ d1_eip[20:15];
+    wire       btb_tag_match = btb_init_done && btb_q[41] && (btb_q[39:34] == d1_btb_tag);
+    assign btb_hit_out       = btb_tag_match;
+    assign btb_take_out      = btb_tag_match && btb_q[33];
+    assign btb_ctr_out       = btb_tag_match ? btb_q[33:32] : 2'd1;
+    assign btb_ind_valid_out = btb_tag_match && btb_q[40];
+    assign btb_ind_tgt_out   = btb_q[31:0];
+
+    // Pure-FF 64B-block SMC snoop + chain guard (zero stale-cycle cs_base!=0 flushes, saves 28 FFs + 32b adder!)
+    wire [25:0] d1_approx_blk = cs_base[31:6] + d1_eip[31:6] - 26'd1;
+    wire [25:0] smc_blk_diff  = smc_wr_lin[31:6] - d1_approx_blk;
+    wire        smc_win_hit   = (smc_blk_diff[25:2] == 24'd0);
+    wire [27:0] smc_req_diff  = req_lin_lat[31:4] - smc_wr_lin[31:4];
+    wire        smc_hit_req   = req_inflight && ((smc_req_diff == 28'd0) || (smc_req_diff == 28'd1));
+    assign smc_hit_out        = smc_wr_valid && (smc_win_hit || smc_hit_req);
+
+    wire [25:0] req_blk_diff  = req_lin_lat[31:6] - ex_store_blk_in;
+    wire [25:0] grd_blk_diff  = ex_store_blk_in - d1_approx_blk;
+    wire smc_blk_match        = (grd_blk_diff[25:2] == 24'd0) ||
+                                (req_inflight && (req_blk_diff[25:1] == 25'd0));
+    assign smc_chain_guard_out = ex_store_blk_valid && smc_blk_match;
+
+    // Flat 1-step line alignment & CS-limit trim for returning I-cache line
+    wire [31:0] pf_lin_now            = cs_base + pf_eip;
+    wire        cs_limit_exceeded_now = (pf_eip > cs_limit);
+    wire        use_ic_ret            = req_inflight && pf_ic_done && !req_discard && !pf_ic_pfault;
+
+    wire [3:0]   src_lane0 = req_lin_lat[3:0];
+    wire [4:0]   avail_cnt = 5'd16 - {1'b0, src_lane0};
+    wire         over_lim  = (req_eip_lat > cs_limit);
+    wire [31:0]  rem_lim   = cs_limit - req_eip_lat;
+    wire         lim_fits  = !over_lim && ((rem_lim[31:4] != 28'd0) ||
+                                            ({1'b0, avail_cnt} <= ({2'b00, rem_lim[3:0]} + 6'd1)));
+
+    logic [4:0] fill_valid_cnt;
+    logic [4:0] fill_push_cnt;
+    logic       fill_hit_lim;
+    always_comb begin
+        if (over_lim) begin
+            fill_valid_cnt = 5'd0;
+            fill_push_cnt  = 5'd1;
+            fill_hit_lim   = 1'b1;
+        end else if (lim_fits) begin
+            fill_valid_cnt = avail_cnt;
+            fill_push_cnt  = avail_cnt;
+            fill_hit_lim   = 1'b0;
+        end else begin
+            fill_valid_cnt = {1'b0, rem_lim[3:0]} + 5'd1;
+            fill_push_cnt  = {1'b0, rem_lim[3:0]} + 5'd2;
+            fill_hit_lim   = 1'b1;
+        end
+    end
+
+    // Direct 16-lane fill alignment shared across q_data[k] & q_data[k+16] (zero 128b ShiftRight0!)
+    wire  [3:0] sh_amt = d1_cons_f ? d1_consume_len : 4'd0;
+    wire  [5:0] sh_cnt = q_cnt - {2'b00, sh_amt};
+
+    wire        ic_pf_ret  = req_inflight && pf_ic_done && !req_discard && pf_ic_pfault;
+    wire        lim_marker = !pf_hold && !req_inflight && !fault_stopped && !wait_smc_drain &&
+                             (q_cnt <= 6'd16) && cs_limit_exceeded_now;
+    wire        use_fill   = ic_pf_ret || use_ic_ret || lim_marker;
+    wire  [4:0] eff_f_cnt  = (ic_pf_ret || lim_marker) ? 5'd1 : (use_ic_ret ? fill_push_cnt : 5'd0);
+
+    wire        slot_can_cache = (cs_base[3:0] == 4'd0) && lim_fits && !fault_stopped &&
+                                 !smc_wr_valid && (req_eip_lat[31:4] != 28'hFFF_FFFF);
+    wire        full_half_fill = slot_can_cache && ((q_cnt == 6'd0) || (wr_ptr[3:0] == 4'd0));
+
+    logic       w_en [0:31];
+    always_comb begin
+        for (int s = 0; s < 32; s++) begin
+            logic [4:0] rel_s;
+            rel_s   = 5'(s) - wr_ptr;
+            w_en[s] = full_half_fill ? (s[4] == wr_ptr[4]) : (rel_s < fill_push_cnt);
+        end
+    end
+
+    // Compact 2-line resident loop cache lookup (0-FF exact 28b linear SMC via smc_wr_lin[31:4] - cs_base[31:4]!)
+    wire        pf_slot0_hit     = slot_v[0] && (pf_eip[31:4] == slot_eip_hi[0]);
+    wire        pf_slot1_hit     = slot_v[1] && (pf_eip[31:4] == slot_eip_hi[1]);
+    wire        pf_slot_hit_raw  = !pf_hold && !fault_stopped && !wait_smc_drain && !req_inflight &&
+                                   (q_cnt == 6'd0) && (pf_slot0_hit || pf_slot1_hit);
+    wire        pf_slot_hit      = pf_slot_hit_raw && !smc_wr_valid;
+    wire        pf_hit_slot      = pf_slot1_hit;
+    wire        pf_both_hit      = pf_hit_slot ? (slot_v[0] && slot_seq_10_r) : (slot_v[1] && slot_seq_01_r);
+    wire [27:0] smc_wr_eip_hi    = smc_wr_lin[31:4] - cs_base[31:4];
+    wire [27:0] smc_wr_eip_p1    = smc_wr_eip_hi + 28'd1;
+
+    // Keep smc_wr_valid (EX VIPT segment/TLB path) completely off pf_ic_req -> l1_icache!
+    wire direct_ic_ok = !pf_hold && !fault_stopped && !wait_smc_drain && !req_inflight &&
+                        (q_cnt <= 6'd16) && !cs_limit_exceeded_now && !pf_slot_hit_raw;
+    wire can_issue_ic = !ex_flush_valid && !d1_redir_f && direct_ic_ok;
+
+    assign pf_ic_req = (req_inflight && !req_mmu_owned && !req_discard) || direct_ic_ok;
+    assign pf_ic_lin = req_inflight ? req_lin_lat : pf_lin_now;
+
+    // Unconditional next-rd_ptr mux eliminates slow LAB clock-enable (ena) setup + routing on Family 1!
+    logic [4:0] rd_ptr_next;
+    always_comb begin
+        if (ex_flush_valid)      rd_ptr_next = {1'b0, cs_base[3:0] + ex_flush_eip[3:0]};
+        else if (d1_redir_f)     rd_ptr_next = {1'b0, d1_redirect_lane4};
+        else if (pf_slot_hit)    rd_ptr_next = {pf_hit_slot, pf_eip[3:0]};
+        else if (d1_cons_f)      rd_ptr_next = rd_ptr + {1'b0, d1_consume_len};
+        else                     rd_ptr_next = rd_ptr;
+    end
+
+    always_ff @(posedge clk or negedge reset_n) begin
+        if (!reset_n) begin
+            rd_ptr          <= 5'd0;
+            rd_ptr_d1       <= 5'd0;
+            wr_ptr          <= 5'd0;
+            q_cnt           <= 6'd0;
+            pf_eip          <= 32'h0000_FFF0;
+            d1_eip          <= 32'h0000_FFF0;
+            fault_stopped   <= 1'b0;
+            fault_kind_r    <= 2'd0;
+            wait_smc_drain  <= 1'b0;
+            req_inflight    <= 1'b0;
+            req_mmu_owned   <= 1'b0;
+            req_discard     <= 1'b0;
+            req_eip_lat     <= 32'd0;
+            req_lin_lat     <= 32'd0;
+            pf_fault_lin_r  <= 32'd0;
+            pf_fault_code_r <= 3'd0;
+            rsb_sp          <= 2'd0;
+            rsb_cnt         <= 3'd0;
+            rsb_push_q      <= 1'b0;
+            rsb_push_eip_q  <= 32'd0;
+            for (int i = 0; i < 4; i++) rsb_stk[i] <= 32'd0;
+            for (int i = 0; i < 32; i++) begin
+                q_data[i] <= 8'd0;
+            end
+            q_is_pfx        <= 32'd0;
+            slot_v          <= 2'b00;
+            slot_eip_hi[0]  <= 28'd0;
+            slot_eip_hi[1]  <= 28'd0;
+            slot_seq_01_r   <= 1'b0;
+            slot_seq_10_r   <= 1'b0;
+        end else begin
+            rd_ptr           <= rd_ptr_next;
+            rd_ptr_d1        <= rd_ptr_next;
+
+            if (ex_flush_valid || ic_inv_all || pf_hold) begin
+                slot_v        <= 2'b00;
+                slot_seq_01_r <= 1'b0;
+                slot_seq_10_r <= 1'b0;
+            end else begin
+                logic [1:0]  nv;
+                logic [27:0] ne0, ne1;
+                nv  = slot_v;
+                ne0 = slot_eip_hi[0];
+                ne1 = slot_eip_hi[1];
+                if (smc_wr_valid) begin
+                    if (slot_eip_hi[0] == smc_wr_eip_hi || slot_eip_hi[0] == smc_wr_eip_p1) nv[0] = 1'b0;
+                    if (slot_eip_hi[1] == smc_wr_eip_hi || slot_eip_hi[1] == smc_wr_eip_p1) nv[1] = 1'b0;
+                end
+                if (use_ic_ret) begin
+                    if (full_half_fill) begin
+                        if (!wr_ptr[4]) begin
+                            nv[0] = 1'b1;
+                            ne0   = req_eip_lat[31:4];
+                            if (nv[1] && (ne1 == req_eip_lat[31:4])) nv[1] = 1'b0;
+                        end else begin
+                            nv[1] = 1'b1;
+                            ne1   = req_eip_lat[31:4];
+                            if (nv[0] && (ne0 == req_eip_lat[31:4])) nv[0] = 1'b0;
+                        end
+                        slot_seq_01_r <= (ne1 == (ne0 + 28'd1)) && (ne0 != 28'hFFF_FFFE);
+                        slot_seq_10_r <= (ne0 == (ne1 + 28'd1)) && (ne1 != 28'hFFF_FFFE);
+                    end else begin
+                        nv[wr_ptr[4]] = 1'b0;
+                    end
+                end
+                slot_v         <= nv;
+                slot_eip_hi[0] <= ne0;
+                slot_eip_hi[1] <= ne1;
+            end
+            if (wait_smc_drain && stores_drained) begin
+                wait_smc_drain <= 1'b0;
+            end
+
+            // Decouple req_mmu_owned from d1_redir_f / ex_flush_valid on direct_ic_ok && pf_ic_accepted!
+            if ((req_inflight || direct_ic_ok) && pf_ic_accepted) begin
+                req_inflight  <= 1'b1;
+                req_mmu_owned <= 1'b1;
+            end
+
+            if (req_inflight && pf_ic_done) begin
+                req_inflight  <= 1'b0;
+                req_mmu_owned <= 1'b0;
+                req_discard   <= 1'b0;
+            end
+
+            // Decouple 64-bit req_eip_lat/req_lin_lat CE from D1 redirect / EX flush cones!
+            if (direct_ic_ok) begin
+                req_eip_lat <= pf_eip;
+                req_lin_lat <= pf_lin_now;
+            end
+
+            // Decouple q_data[0..31] FF clock-enables from D1 redirect / EX flush cones!
+            if (use_ic_ret) begin
+                for (int s = 0; s < 32; s++) begin
+                    if (w_en[s]) begin
+                        q_data[s]   <= pf_ic_line[s[3:0]*8 +: 8];
+                        q_is_pfx[s] <= is_pfx_or_0f(pf_ic_line[s[3:0]*8 +: 8]);
+                    end
+                end
+            end
+
+            // Dedicated d1_eip update with isolated d1_cons_eip / d1_redir_eip CE (zero coupling to rd_ptr!)
+            if (ex_flush_valid) begin
+                d1_eip <= ex_flush_eip;
+            end else if (d1_redir_eip) begin
+                d1_eip <= d1_redirect_eip;
+            end else if (d1_cons_eip) begin
+                d1_eip <= d1_seq_eip;
+            end
+
+            if (ex_flush_valid) begin
+                logic       wait_dr;
+                logic [3:0] fl_lane;
+                wait_dr        = ex_flush_wait_drain && !stores_drained;
+                fl_lane        = cs_base[3:0] + ex_flush_eip[3:0];
+                wr_ptr         <= {1'b0, fl_lane};
+                q_cnt          <= 6'd0;
+                pf_eip         <= ex_flush_eip;
+                fault_stopped  <= 1'b0;
+                wait_smc_drain <= wait_dr;
+                rsb_sp         <= 2'd0;
+                rsb_cnt        <= 3'd0;
+                rsb_push_q     <= 1'b0;
+                if (req_inflight && !pf_ic_done) begin
+                    if (req_mmu_owned || pf_ic_accepted) begin
+                        req_discard <= 1'b1;
+                    end else begin
+                        req_inflight  <= 1'b0;
+                        req_mmu_owned <= 1'b0;
+                        req_discard   <= 1'b0;
+                    end
+                end else if (direct_ic_ok && pf_ic_accepted) begin
+                    req_discard <= 1'b1;
+                end
+            end else if (d1_redir_f) begin
+                // synthesis translate_off
+                if (d1_redirect_lane4 !== (cs_base[3:0] + d1_redirect_eip[3:0])) begin
+                    $fatal(1, "z486_btb_pf: d1_redirect_lane4=%0h != %0h",
+                           d1_redirect_lane4, cs_base[3:0] + d1_redirect_eip[3:0]);
+                end
+                // synthesis translate_on
+                wr_ptr        <= {1'b0, d1_redirect_lane4};
+                q_cnt         <= 6'd0;
+                pf_eip        <= d1_redirect_eip;
+                fault_stopped <= 1'b0;
+                if (req_inflight && !pf_ic_done) begin
+                    if (req_mmu_owned || pf_ic_accepted) begin
+                        req_discard <= 1'b1;
+                    end else begin
+                        req_inflight  <= 1'b0;
+                        req_mmu_owned <= 1'b0;
+                        req_discard   <= 1'b0;
+                    end
+                end else if (direct_ic_ok && pf_ic_accepted) begin
+                    req_discard <= 1'b1;
+                end
+            end else if (pf_slot_hit) begin
+                wr_ptr <= {pf_both_hit ? pf_hit_slot : ~pf_hit_slot, 4'd0};
+                q_cnt  <= (pf_both_hit ? 6'd32 : 6'd16) - {2'd0, pf_eip[3:0]};
+                pf_eip <= {pf_eip[31:4] + (pf_both_hit ? 28'd2 : 28'd1), 4'd0};
+            end else begin
+                logic [5:0] base_new_cnt, next_cnt;
+                base_new_cnt = q_cnt + {1'b0, eff_f_cnt};
+                next_cnt     = base_new_cnt - {2'b00, sh_amt};
+
+                if (use_fill) begin
+                    wr_ptr <= wr_ptr + eff_f_cnt;
+                end
+
+                if (ic_pf_ret) begin
+                    fault_kind_r    <= 2'd2;
+                    fault_stopped   <= 1'b1;
+                end else if (use_ic_ret) begin
+                    // synthesis translate_off
+                    if (req_lin_lat[3:0] != wr_ptr[3:0]) begin
+                        $fatal(1, "z486_btb_pf: wr_ptr[3:0]=%0d != req_lin_lat[3:0]=%0d", wr_ptr[3:0], req_lin_lat[3:0]);
+                    end
+                    // synthesis translate_on
+                    if (fill_hit_lim) begin
+                        fault_kind_r  <= 2'd1;
+                        fault_stopped <= 1'b1;
+                    end else begin
+                        pf_eip <= req_eip_lat + {27'd0, fill_push_cnt};
+                    end
+                end else if (lim_marker) begin
+                    fault_kind_r  <= 2'd1;
+                    fault_stopped <= 1'b1;
+                end else if (can_issue_ic) begin
+                    req_inflight <= 1'b1;
+                    req_discard  <= 1'b0;
+                end
+
+                q_cnt <= next_cnt;
+            end
+
+            // Decouple pf_fault_lin_r / pf_fault_code_r from d1_redir_f (only read when fault_stopped==1!)
+            if (ic_pf_ret) begin
+                pf_fault_lin_r  <= req_lin_lat;
+                pf_fault_code_r <= pf_ic_pfcode;
+            end
+
+            // 1-stage pipelined RSB push (severs 128 FFs of rsb_stk[0..3] from rd_ptr_d1 / d1_redir_f!)
+            if (!ex_flush_valid) begin
+                logic rsb_pop_now;
+                rsb_pop_now = d1_redir_f && !d1_rsb_push && d1_rsb_pop;
+                if (rsb_push_q) begin
+                    rsb_stk[rsb_sp] <= rsb_push_eip_q;
+                end
+                if (rsb_push_q && !rsb_pop_now) begin
+                    rsb_sp <= rsb_sp + 2'd1;
+                    if (rsb_cnt < 3'd4) rsb_cnt <= rsb_cnt + 3'd1;
+                end else if (!rsb_push_q && rsb_pop_now && (rsb_cnt != 3'd0)) begin
+                    rsb_sp  <= rsb_sp - 2'd1;
+                    rsb_cnt <= rsb_cnt - 3'd1;
+                end
+                rsb_push_q <= ((d1_redir_f && d1_rsb_push) || (!d1_redir_f && !pf_slot_hit && d1_cons_f && d1_rsb_push));
+                if ((d1_redir_f || d1_cons_f) && d1_rsb_push) begin
+                    rsb_push_eip_q <= d1_rsb_push_eip;
+                end
+            end
+        end
+    end
+
+endmodule

@@ -21,63 +21,81 @@ module dsp_mul (
     output reg          active          // Multiplication in progress (only for 32-bit)
 );
 
-    wire [15:0] Alo = multiplicand[15:0];
-    wire [15:0] Ahi = multiplicand[31:16];
-    wire [15:0] Blo = multiplier[15:0];
-    wire [15:0] Bhi = multiplier[31:16];
+    // Unified 17x17 partial-product decomposition across 8-, 16-, and 32-bit
+    // signed/unsigned multiplies:
+    //   - 8/16-bit signed/unsigned and 32-bit unsigned low half share a_lo17 * b_lo17
+    //     (eliminating separate 8-bit and 16-bit DSP multipliers).
+    //   - Cross terms a_lo17 * Bhi_s + Ahi_s * b_lo17 map to one Cyclone V
+    //     sum-of-two-18x18 DSP block; p_lo_r and p_hi_r pack into a second
+    //     dual-18x18 DSP block (2-3 DSP blocks total vs 6 previously).
+    logic signed [16:0] a_lo17;
+    logic signed [16:0] b_lo17;
+    always_comb begin
+        case (op_size)
+            2'd0: begin
+                a_lo17 = is_signed ? {{9{multiplicand[7]}}, multiplicand[7:0]}
+                                   : {9'b0, multiplicand[7:0]};
+                b_lo17 = is_signed ? {{9{multiplier[7]}}, multiplier[7:0]}
+                                   : {9'b0, multiplier[7:0]};
+            end
+            2'd1: begin
+                a_lo17 = is_signed ? {multiplicand[15], multiplicand[15:0]}
+                                   : {1'b0, multiplicand[15:0]};
+                b_lo17 = is_signed ? {multiplier[15], multiplier[15:0]}
+                                   : {1'b0, multiplier[15:0]};
+            end
+            default: begin
+                a_lo17 = {1'b0, multiplicand[15:0]};
+                b_lo17 = {1'b0, multiplier[15:0]};
+            end
+        endcase
+    end
 
-    // Lower halves are always zero-extended (they represent positive values)
-    // Upper halves are sign-extended only for signed multiplication
-    wire signed [16:0] Alo_s = {1'b0, Alo};  // Always positive
-    wire signed [16:0] Blo_s = {1'b0, Blo};  // Always positive
-    wire signed [16:0] Ahi_s = is_signed ? {Ahi[15], Ahi} : {1'b0, Ahi};
-    wire signed [16:0] Bhi_s = is_signed ? {Bhi[15], Bhi} : {1'b0, Bhi};
+    wire signed [16:0] Ahi_s = is_signed ? {multiplicand[31], multiplicand[31:16]}
+                                         : {1'b0, multiplicand[31:16]};
+    wire signed [16:0] Bhi_s = is_signed ? {multiplier[31], multiplier[31:16]}
+                                         : {1'b0, multiplier[31:16]};
 
-    // DSP multiplication
-    wire signed [33:0] p0 = Alo_s * Blo_s;  // Always positive (both inputs positive)
-    wire signed [33:0] p1 = Alo_s * Bhi_s;  // Sign depends on Bhi
-    wire signed [33:0] p2 = Ahi_s * Blo_s;  // Sign depends on Ahi
-    wire signed [33:0] p3 = Ahi_s * Bhi_s;  // Sign depends on both
+    wire signed [33:0] p_lo_comb = a_lo17 * b_lo17;
+    wire signed [33:0] p_hi_comb = Ahi_s * Bhi_s;
+    wire signed [34:0] mid_comb  = (a_lo17 * Bhi_s) + (Ahi_s * b_lo17);
 
-    // 8-bit: sign-extend to 17 bits
-    wire signed [16:0] a8_s = is_signed ? {{9{multiplicand[7]}}, multiplicand[7:0]}
-                                        : {9'b0, multiplicand[7:0]};
-    wire signed [16:0] b8_s = is_signed ? {{9{multiplier[7]}}, multiplier[7:0]}
-                                        : {9'b0, multiplier[7:0]};
-    wire signed [33:0] p8 = a8_s * b8_s;
+    reg                cycle_count;
+    reg signed [33:0]  p_lo_r;
+    reg signed [33:0]  p_hi_r;
+    reg signed [34:0]  mid_r;
+    reg        [63:0]  acc;
 
-    // 16-bit: sign-extend to 17 bits
-    wire signed [16:0] a16_s = is_signed ? {multiplicand[15], multiplicand[15:0]}
-                                         : {1'b0, multiplicand[15:0]};
-    wire signed [16:0] b16_s = is_signed ? {multiplier[15], multiplier[15:0]}
-                                         : {1'b0, multiplier[15:0]};
-    wire signed [33:0] p16 = a16_s * b16_s;
-
-    // 32-bit: the four partial products are summed in two stages, each a
-    // DSP multiply plus one 64-bit add: the start cycle forms the low pair
-    // (p0 + p1 << 16) and the high pair (p2 << 16 + p3 << 32), the next cycle
-    // adds them.
-    reg [1:0] cycle_count;
-    reg [63:0] acc;
-    reg [63:0] part_lo;
-    reg [63:0] part_hi;
+    wire load_partials = start && !cycle_count;
 
     always_ff @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
-            cycle_count <= 2'd0;
-            acc <= 64'd0;
-            part_lo <= 64'd0;
-            part_hi <= 64'd0;
-            active <= 1'b0;
-        end else if (start && cycle_count == 2'd0 && op_size == 2'd2) begin
-            part_lo <= {32'd0, p0[31:0]} + {{16{p1[33]}}, p1, 16'b0};
-            part_hi <= {{16{p2[33]}}, p2, 16'b0} + {p3[31:0], 32'b0};
-            cycle_count <= 2'd1;
-            active <= 1'b1;
-        end else if (cycle_count == 2'd1) begin
-            acc <= part_lo + part_hi;
-            cycle_count <= 2'd0;
-            active <= 1'b0;
+            p_lo_r <= 34'sd0;
+            p_hi_r <= 34'sd0;
+            mid_r  <= 35'sd0;
+        end else if (load_partials) begin
+            p_lo_r <= p_lo_comb;
+            p_hi_r <= p_hi_comb;
+            mid_r  <= mid_comb;
+        end
+    end
+
+    // Because 32-bit p_lo_r[31:0] is unsigned in [0, 0xFFFE0001],
+    // (p_hi_r << 32) + p_lo_r has zero carry across bit 32 and is pure
+    // concatenation {p_hi_r[31:0], p_lo_r[31:0]}; only bits [63:16] need one
+    // 48-bit addition with sign-extended mid_r.
+    always_ff @(posedge clk or negedge reset_n) begin
+        if (!reset_n) begin
+            cycle_count <= 1'b0;
+            acc         <= 64'd0;
+            active      <= 1'b0;
+        end else if (load_partials && op_size == 2'd2) begin
+            cycle_count <= 1'b1;
+            active      <= 1'b1;
+        end else if (cycle_count) begin
+            acc         <= {{p_hi_r[31:0], p_lo_r[31:16]} + {{13{mid_r[34]}}, mid_r}, p_lo_r[15:0]};
+            cycle_count <= 1'b0;
+            active      <= 1'b0;
         end
     end
 
@@ -87,9 +105,9 @@ module dsp_mul (
             done_r <= 1'b0;
         end else begin
             // Done pulses high when:
-            // - 8/16-bit: one cycle after start
-            // - 32-bit: one cycle after the two partial sums are added
-            done_r <= (start && op_size != 2'd2) || (cycle_count == 2'd1);
+            // - 8/16-bit: one cycle after start (p_lo_r valid)
+            // - 32-bit: one cycle after partial sums are added into acc
+            done_r <= (load_partials && op_size != 2'd2) || cycle_count;
         end
     end
 
@@ -101,18 +119,9 @@ module dsp_mul (
     //   32-bit: bits [63:0] contain the 64-bit product (upper in [63:32], lower in [31:0])
     always_comb begin
         case (op_size)
-            2'd0: begin  // 8-bit
-                // p8[15:0] contains the 16-bit product
-                product = {24'b0, p8[15:8], p8[7:0], 24'b0};
-            end
-            2'd1: begin  // 16-bit
-                // p16[31:0] contains the 32-bit product
-                product = {16'b0, p16[31:16], p16[15:0], 16'b0};
-            end
-            default: begin  // 32-bit
-                // acc contains the 64-bit product (valid when done)
-                product = acc;
-            end
+            2'd0:    product = {24'b0, p_lo_r[15:0], 24'b0};
+            2'd1:    product = {16'b0, p_lo_r[31:0], 16'b0};
+            default: product = acc;
         endcase
     end
 

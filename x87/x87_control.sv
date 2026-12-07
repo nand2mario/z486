@@ -4,6 +4,7 @@
 //
 `include "x87_logexp_rom.sv"
 
+(* altera_attribute = "-name QII_AUTO_PACKED_REGISTERS NORMAL" *)
 module x87_control
     import x87_pkg::*, x87_ucode_pkg::*;
 (
@@ -35,6 +36,9 @@ module x87_control
     output logic        pereq,                  // CPU operand-transfer/completion request.
     output logic        error_n,                // Active-low unmasked-error status.
     output logic        queue_safe,             // Masked exceptions permit one queued command.
+    output logic        idle_cmd_ready,         // Pure-FF ready for zero-bubble register ESC / pop launch (no cmd_fop/valid loop).
+    output logic        direct_m32_slot_ready,  // Pure-FF ready for zero-bubble m32fp launch (no cmd_valid loop).
+    input  logic        suppress_store_pop,     // Defer FSTP/FISTP/FBSTP stack pop until X87_COMMIT_POP.
 
     // Low-rate hardware diagnostics; sampled only by the MiSTer watchdog.
     output logic [31:0] debug_state             // Packed command/executor progress.
@@ -112,7 +116,6 @@ rx_kind_t rx_kind;                     // Active CPU-to-x87 transfer format.
 logic [4:0] rx_index;                  // Environment/state stream position.
 logic [79:0] rx_payload;               // Byte-compacted current numeric operand.
 logic [3:0]  rx_byte_count;            // Valid bytes accumulated in rx_payload.
-logic [159:0] rx_state_shift;           // Two raw m80 values during FRSTOR.
 
 logic [1:0] tx_count;
 logic [3:0] tx_last_be;
@@ -146,13 +149,13 @@ logic         memory_math_compare;
 logic         memory_math_subtract;
 logic         memory_math_reverse;
 logic         memory_math_pop;
-logic         store_pending;           // ST0 conversion/transfer setup is pending.
 logic         store_integer;
 logic [1:0]   store_width;
 logic         store_pop;
 logic         store_source_empty;
-x87_reg_t     store_source;
-logic [79:0]  store_source_raw;
+// Shared mutually-exclusive scratch x87_reg_t registers across FPREM, FSCALE, LOGEXP, POLY, FPTAN
+x87_reg_t     x87_aux_a;
+x87_reg_t     x87_aux_b;
 logic         store_bcd;
 logic         bcd_convert_pending;
 logic  [6:0]  bcd_shift_count;
@@ -223,8 +226,6 @@ logic            poly_xneg, poly_yneg;
 logic            poly_cosine;
 logic            poly_final;               // the executor runs the last operation
 logic            poly_denormal;            // the classified operand was denormal
-x87_reg_t        poly_aux;                 // cos(x) for FPTAN and FSINCOS
-x87_reg_t        poly_opa;
 x87_reg_t        poly_scratch [0:15];      // temporaries (x87_reg_t, no conversion)
 x87_reg_t        poly_scratch_q;
 x87_reg_t        poly_const_q;
@@ -233,7 +234,6 @@ logic [3:0]      poly_waddr;
 x87_reg_t        poly_wdata;
 logic [3:0]      poly_saddr;
 logic [5:0]      poly_caddr;
-x87_reg_t     fptan_push_value;          // Value pushed after the ST0 write (1.0 or cos).
 typedef enum logic [2:0] {
     FPREM_IDLE,
     FPREM_DIVIDE,
@@ -242,22 +242,19 @@ typedef enum logic [2:0] {
     FPREM_SUBTRACT
 } fprem_phase_t;
 fprem_phase_t fprem_phase;
-x87_reg_t     fprem_dividend;
-x87_reg_t     fprem_divisor;
 logic [2:0]   fprem_quotient_bits;
 logic         fprem_nearest;             // FPREM1: round the quotient to nearest.
 logic         fyl2xp1_add_pending;       // FYL2XP1: ST0 + 1.0 precedes the FYL2X path.
-x87_reg_t     fyl2xp1_y;                 // FYL2XP1's ST(1), held across the add.
 logic         fxtract_exp_pending;       // FXTRACT: the FILD of the exponent writes here.
 logic [2:0]   fxtract_exp_index;
 typedef enum logic [1:0] {
     FSCALE_IDLE,
     FSCALE_SHIFT,
-    FSCALE_APPLY
+    FSCALE_APPLY,
+    FSCALE_FXTRACT_NORM
 } fscale_phase_t;
 fscale_phase_t fscale_phase;
-x87_reg_t      fscale_value;
-logic   [52:0] fscale_shift;
+logic   [52:0] fscale_shift;             // Shared shift register for FSCALE & F2XM1 argument reduction
 logic    [5:0] fscale_shift_count;
 logic          fscale_sign;
 logic signed [31:0] fscale_delta;
@@ -274,25 +271,19 @@ typedef enum logic [3:0] {
 } logexp_phase_t;
 logexp_phase_t logexp_phase;
 logic          logexp_fyl2x;
-x87_reg_t      logexp_input;
-x87_reg_t      logexp_multiplier;
-logic   [52:0] logexp_argument_shift;
-logic    [5:0] logexp_argument_shift_count;
+logic          logexp_f2xm1_inexact;
 logic    [9:0] logexp_address;
 logic   [99:0] logexp_data;
 logic signed [54:0] logexp_base_q52;
 logic signed [45:0] logexp_delta_q52;
 logic          [7:0] logexp_fraction;
-logic signed [69:0] logexp_offset_q52;
-logic signed [54:0] logexp_interpolated_q52;
-logic signed [69:0] logexp_fixed_q52;
-logic         [69:0] logexp_normal_magnitude;
+wire signed [54:0] logexp_interp_prod = logexp_delta_q52 * $signed({1'b0, logexp_fraction});
+logic signed [69:0] logexp_acc_q52;
 logic signed  [16:0] logexp_normal_exp;
 logic                logexp_normal_sign;
 logic                logexp_normal_guard;
 logic                logexp_normal_round;
 logic                logexp_normal_sticky;
-x87_reg_t             logexp_result;
 logic   [7:0] v2_exec_uaddr;
 
 wire [15:0] status_word = {status_flags[15:14], top, status_flags[10:0]};
@@ -321,7 +312,7 @@ wire trans_inexact = v2_exec_inexact || poly_final_done;
 wire trans_denormal_operand = v2_exec_denormal_operand ||
                               (poly_final_done && poly_denormal);
 x87_reg_t trans_aux;
-assign trans_aux = poly_final_done ? poly_aux : x87_one();
+assign trans_aux = poly_final_done ? x87_aux_b : x87_one();
 wire math_done = v2_exec_math_done && (fprem_phase == FPREM_IDLE) &&
                  !(trans_done && fptan_trans_pending) && !fyl2xp1_add_pending &&
                  !trans_compute && !poly_internal;
@@ -418,19 +409,14 @@ function automatic logic signed [69:0] x87_log2_integer_q52(
 endfunction
 
 function automatic logic [2:0] x87_integer_low3(input x87_reg_t value);
-    logic signed [16:0] unbiased;
-    logic [63:0] magnitude;
+    logic [56:0] w57;
+    logic [5:0]  idx;
     begin
-        unbiased = $signed({2'b00, value.exp}) - 17'sd16383;
-        if ((value.class_id == X87_ZERO) || (unbiased < 0))
+        if ((value.class_id == X87_ZERO) || (value.exp < 15'd16383) || (value.exp > 15'd16437))
             return 3'b000;
-        if (unbiased > 54)
-            return 3'b000;
-        if (unbiased >= 52)
-            magnitude = {11'b0, value.sig} << (unbiased - 52);
-        else
-            magnitude = {11'b0, value.sig} >> (52 - unbiased);
-        return magnitude[2:0];
+        w57 = {2'b00, value.sig, 2'b00};
+        idx = 6'd53 - value.exp[5:0];
+        return w57[idx +: 3];
     end
 endfunction
 
@@ -538,6 +524,23 @@ task automatic write_stack(input logic [2:0] index, input x87_reg_t value);
     end
 endtask
 
+task automatic write_stack_indef(input logic [2:0] index);
+    begin
+        stack_addr_a <= index;
+        stack_write_data_a <= 80'hffff_c000_0000_0000_0000;
+        stack_write_a <= 1'b1;
+        set_tag_a(index, 2'b10);
+    end
+endtask
+
+task automatic schedule_result_indef(input logic [2:0] index);
+    begin
+        result_write_index <= index;
+        result_write_raw <= 80'hffff_c000_0000_0000_0000;
+        result_write_pending <= 1'b1;
+    end
+endtask
+
 task automatic write_stack_raw(
     input logic [2:0] index,
     input logic [79:0] value
@@ -600,7 +603,7 @@ task automatic push_raw_tagged(
             raise_stack_fault(1'b1);
             if (control_word[0]) begin
                 top <= new_top;
-                write_stack(new_top, x87_indefinite());
+                write_stack_indef(new_top);
             end
         end
     end
@@ -640,51 +643,43 @@ endtask
 task automatic start_store(
     input logic integer_store,
     input logic [1:0] width,
-    input logic pop
+    input logic pop,
+    input logic is_bcd
 );
-    logic source_empty;
+    logic source_empty, eff_pop;
     begin
-        source_empty = stack_empty(st0_index);
-        store_pending <= 1'b1;
-        store_bcd <= 1'b0;
-        store_integer <= integer_store;
-        store_width <= width;
-        store_pop <= pop;
+        source_empty       = stack_empty(st0_index);
+        eff_pop            = pop && !suppress_store_pop;
+        store_bcd          <= is_bcd;
+        store_integer      <= integer_store;
+        store_width        <= width;
+        store_pop          <= eff_pop;
         store_source_empty <= source_empty;
-        // Store commands request CPU reads only after converted words enter
-        // the output FIFO.
         command_complete_pulse <= 1'b0;
-        if (source_empty) begin
+        if (source_empty)
             raise_stack_fault(1'b0);
-            store_source <= x87_indefinite();
-            store_source_raw <= x87_to_m80(x87_indefinite());
-        end else begin
-            store_source <= stack_read_data_a;
-            store_source_raw <= stack_read_raw_a;
+        else
             status_flags[9] <= 1'b0;
-        end
-    end
-endtask
 
-task automatic start_bcd_store;
-    logic source_empty;
-    begin
-        source_empty = stack_empty(st0_index);
-        store_pending <= 1'b1;
-        store_bcd <= 1'b1;
-        store_integer <= 1'b1;
-        store_width <= 2'd2;
-        store_pop <= 1'b1;
-        store_source_empty <= source_empty;
-        command_complete_pulse <= 1'b0;
-        if (source_empty) begin
-            raise_stack_fault(1'b0);
-            store_source <= x87_indefinite();
-            store_source_raw <= x87_to_m80(x87_indefinite());
+        if (!is_bcd && !integer_store && (width == 2'd2)) begin
+            tx_state_shift <= {
+                80'h0,
+                source_empty ? 80'hffff_c000_0000_0000_0000 : stack_read_raw_a};
+            tx_count <= 2'd3;
+            tx_last_be <= 4'h3;
+            tx_index <= 5'd0;
+            tx_kind <= TX_VALUE;
+            tx_generation_done <= 1'b0;
+            if (eff_pop && (!source_empty || control_word[0]))
+                pop_pending <= 1'b1;
         end else begin
-            store_source <= stack_read_data_a;
-            store_source_raw <= stack_read_raw_a;
-            status_flags[9] <= 1'b0;
+            v2_exec_op <= (is_bcd || integer_store) ? X87_CONVERT_FIST
+                        : (width == 2'd0) ? X87_CONVERT_FST_M32
+                        : X87_CONVERT_FST_M64;
+            v2_exec_owner   <= EXEC_STORE;
+            v2_exec_size    <= is_bcd ? 2'd2 : width;
+            arith_operand_a <= source_empty ? x87_indefinite() : stack_read_data_a;
+            v2_exec_pending <= 1'b1;
         end
     end
 endtask
@@ -720,7 +715,7 @@ task automatic commit_state_pair(
     logic [2:0] even_index;
     logic [2:0] odd_index;
     begin
-        completed_pair = {final_word, rx_state_shift[127:0]};
+        completed_pair = {final_word, tx_state_shift[127:0]};
         even_index = top + {pair_index, 1'b0};
         odd_index = even_index + 3'd1;
         stack_addr_a <= even_index;
@@ -748,7 +743,23 @@ wire core_cmd_ready = ((rx_kind == RX_NONE) || restartable_rx_command) &&
                    !command_pending && !stack_write_a && !stack_write_b &&
                    !push_pending &&
                    (!memory_math_pending || restartable_rx_command) &&
-                   !store_pending && !bcd_convert_pending && !bcd_load_pending &&
+                   !bcd_convert_pending && !bcd_load_pending &&
+                   !pop_pending &&
+                   !result_write_pending &&
+                   !v2_exec_pending &&
+                   !v2_exec_busy && !v2_exec_done &&
+                   !fptan_trans_pending && !fptan_div_pending &&
+                   !fptan_push_after_result &&
+                   (fscale_phase == FSCALE_IDLE) &&
+                   (logexp_phase == LOGEXP_IDLE) && !poly_active &&
+                   !read_resp_valid;
+wire core_idle_ready = (rx_kind == RX_NONE) &&
+                   (tx_kind == TX_NONE) &&
+                   (transfer_count == 2'd0) &&
+                   !command_pending && !stack_write_a && !stack_write_b &&
+                   !push_pending &&
+                   !memory_math_pending &&
+                   !bcd_convert_pending && !bcd_load_pending &&
                    !pop_pending &&
                    !result_write_pending &&
                    !v2_exec_pending &&
@@ -760,8 +771,10 @@ wire core_cmd_ready = ((rx_kind == RX_NONE) || restartable_rx_command) &&
                    !read_resp_valid;
 // Direct memory commands remain ordered ahead of later bridge commands. Only
 // masked-exception mode permits capture while a predecessor is still active.
-assign direct_m32_ready = !direct_m32_pending && !cmd_valid && queue_safe;
-assign cmd_ready = !direct_m32_pending && core_cmd_ready;
+assign direct_m32_ready      = !direct_m32_pending && !cmd_valid && queue_safe;
+assign cmd_ready             = !direct_m32_pending && core_cmd_ready;
+assign idle_cmd_ready        = !direct_m32_pending && core_idle_ready;
+assign direct_m32_slot_ready = !direct_m32_pending && queue_safe;
 assign word_in_ready = (rx_kind != RX_NONE) && transfer_push_ready;
 assign read_req_ready = !read_resp_valid &&
                         (!read_req_data_port ||
@@ -792,31 +805,24 @@ wire [2:0] tx_entry_bytes = transfer_byte_count(transfer_pop_data[35:32]);
 wire [2:0] tx_request_bytes = transfer_byte_count(read_req_be);
 wire tx_entry_consumed = tx_byte_offset + tx_request_bytes >= tx_entry_bytes;
 wire v2_exec_start = v2_exec_pending && !v2_exec_busy;
-logic [71:0] bcd_adjusted;
-integer bcd_digit;
-// FBSTP converts in place in the idle transmit shift register: digits in
-// [135:64], the binary magnitude in [63:0], one double-dabble step a clock.
-wire [71:0] bcd_digits = tx_state_shift[135:64];
+// Shared 18-digit BCD adjuster across FBSTP (+3 if >=5) and FBLD (-3 if >=8).
+logic [71:0] bcd_shared_adj;
+wire  [71:0] bcd_in_digits = bcd_load_pending ? {1'b0, tx_state_shift[135:65]}
+                                              : tx_state_shift[135:64];
 always_comb begin
-    bcd_adjusted = bcd_digits;
-    for (bcd_digit = 0; bcd_digit < 18; bcd_digit = bcd_digit + 1)
-        if (bcd_digits[bcd_digit*4 +: 4] >= 4'd5)
-            bcd_adjusted[bcd_digit*4 +: 4] =
-                bcd_digits[bcd_digit*4 +: 4] + 4'd3;
-end
-// FBLD runs the reverse in the same register: shift the digits right into
-// the binary half, then take 3 from each digit of 8 or more.
-logic [71:0] bcd_load_adjusted;
-wire [71:0] bcd_load_digits = {1'b0, tx_state_shift[135:65]};
-always_comb begin
-    bcd_load_adjusted = bcd_load_digits;
-    for (bcd_digit = 0; bcd_digit < 18; bcd_digit = bcd_digit + 1)
-        if (bcd_load_digits[bcd_digit*4 +: 4] >= 4'd8)
-            bcd_load_adjusted[bcd_digit*4 +: 4] =
-                bcd_load_digits[bcd_digit*4 +: 4] - 4'd3;
+    bcd_shared_adj = bcd_in_digits;
+    for (int d = 0; d < 18; d++) begin
+        if (bcd_load_pending) begin
+            if (bcd_in_digits[d*4 +: 4] >= 4'd8)
+                bcd_shared_adj[d*4 +: 4] = bcd_in_digits[d*4 +: 4] - 4'd3;
+        end else begin
+            if (bcd_in_digits[d*4 +: 4] >= 4'd5)
+                bcd_shared_adj[d*4 +: 4] = bcd_in_digits[d*4 +: 4] + 4'd3;
+        end
+    end
 end
 wire signed [32:0] fscale_scaled_exp =
-    $signed({18'b0, fscale_value.exp}) + fscale_delta;
+    $signed({18'b0, x87_aux_a.exp}) + fscale_delta;
 assign busy_n = !(((v2_exec_owner == EXEC_MATH) &&
                    (v2_exec_pending || v2_exec_busy)) ||
                   poly_active ||
@@ -831,7 +837,7 @@ assign pereq = (rx_kind != RX_NONE) || poly_active ||
                direct_m32_pending || command_pending ||
                stack_write_a || stack_write_b ||
                push_pending || memory_math_pending ||
-               store_pending || bcd_convert_pending || bcd_load_pending ||
+               bcd_convert_pending || bcd_load_pending ||
                pop_pending || result_write_pending ||
                v2_exec_pending || v2_exec_busy || v2_exec_done ||
                fptan_trans_pending || fptan_div_pending ||
@@ -1018,17 +1024,29 @@ always_comb begin
         poly_caddr = poly_word.a_index + (poly_word.a_id ? {4'd0, poly_id} : 6'd0);
     end
 end
+// Infer synchronous M10K ROMs for poly_word (128x34) and poly_const (64x75) (~400 ALMs saved!)
+(* romstyle = "M10K" *) logic [33:0] poly_word_rom  [0:127];
+(* romstyle = "M10K" *) logic [74:0] poly_const_rom [0:63];
+initial begin
+    for (int i = 0; i < 128; i++) poly_word_rom[i]  = x87_poly_word(7'(i));
+    for (int i = 0; i < 64;  i++) poly_const_rom[i] = x87_poly_const(6'(i));
+end
+logic [33:0] poly_word_raw_q;
+logic [74:0] poly_const_raw_q;
 always_ff @(posedge clk) begin
     if (poly_we)
         poly_scratch[poly_waddr] <= poly_wdata;
-    poly_scratch_q <= poly_scratch[poly_saddr];
-    poly_const_q <= x87_reg_t'(x87_poly_const(poly_caddr));
+    poly_scratch_q   <= poly_scratch[poly_saddr];
+    poly_const_raw_q <= poly_const_rom[poly_caddr];
+    if (poly_phase == POLY_DECODE)
+        poly_word_raw_q <= poly_word_rom[poly_pc];
 end
-x87_reg_t poly_opb_read;
-x87_reg_t poly_opa_read;
+assign poly_word    = x87_poly_word_t'(poly_word_raw_q);
+assign poly_const_q = x87_reg_t'(poly_const_raw_q);
+x87_reg_t poly_op_read;
 logic [2:0] poly_round_low3;               // n mod 8 of the RND result's magnitude
-assign poly_opb_read = poly_word.b_const ? poly_const_q : poly_scratch_q;
-assign poly_opa_read = poly_word.a_const ? poly_const_q : poly_scratch_q;
+assign poly_op_read = ((poly_phase == POLY_FETCH_B) ? poly_word.a_const : poly_word.b_const)
+                    ? poly_const_q : poly_scratch_q;
 assign poly_round_low3 = x87_integer_low3(v2_exec_result);
 
 wire [1:0] executor_rounding_mode =
@@ -1099,7 +1117,6 @@ always_ff @(posedge clk) begin
         rx_index <= 5'd0;
         rx_payload <= 80'h0;
         rx_byte_count <= 4'd0;
-        rx_state_shift <= '0;
         tx_kind <= TX_NONE;
         tx_count <= 2'd0;
         tx_last_be <= 4'hf;
@@ -1120,13 +1137,12 @@ always_ff @(posedge clk) begin
         memory_math_subtract <= 1'b0;
         memory_math_reverse <= 1'b0;
         memory_math_pop <= 1'b0;
-        store_pending <= 1'b0;
         store_integer <= 1'b0;
         store_width <= 2'd0;
         store_pop <= 1'b0;
         store_source_empty <= 1'b0;
-        store_source <= x87_empty();
-        store_source_raw <= 80'h0;
+        x87_aux_a <= x87_empty();
+        x87_aux_b <= x87_one();
         store_bcd <= 1'b0;
         bcd_convert_pending <= 1'b0;
         bcd_shift_count <= 7'd0;
@@ -1155,10 +1171,8 @@ always_ff @(posedge clk) begin
         fptan_div_pending <= 1'b0;
         fptan_push_after_result <= 1'b0;
         fptan_sincos <= 1'b0;
-        fptan_push_value <= x87_one();
         poly_phase <= POLY_IDLE;
         poly_pc <= 7'd0;
-        poly_word <= '0;
         poly_quadrant <= 2'd0;
         poly_swap <= 1'b0;
         poly_id <= 2'd0;
@@ -1167,43 +1181,30 @@ always_ff @(posedge clk) begin
         poly_cosine <= 1'b0;
         poly_final <= 1'b0;
         poly_denormal <= 1'b0;
-        poly_aux <= x87_one();
-        poly_opa <= x87_empty();
         fprem_phase <= FPREM_IDLE;
         fprem_nearest <= 1'b0;
         fyl2xp1_add_pending <= 1'b0;
-        fyl2xp1_y <= x87_empty();
         fxtract_exp_pending <= 1'b0;
         fxtract_exp_index <= 3'd0;
-        fprem_dividend <= x87_empty();
-        fprem_divisor <= x87_empty();
         fprem_quotient_bits <= 3'b000;
         fscale_phase <= FSCALE_IDLE;
-        fscale_value <= x87_empty();
         fscale_shift <= '0;
         fscale_shift_count <= '0;
         fscale_sign <= 1'b0;
         fscale_delta <= '0;
         logexp_phase <= LOGEXP_IDLE;
         logexp_fyl2x <= 1'b0;
-        logexp_input <= x87_empty();
-        logexp_multiplier <= x87_empty();
-        logexp_argument_shift <= '0;
-        logexp_argument_shift_count <= '0;
+        logexp_f2xm1_inexact <= 1'b0;
         logexp_address <= 10'd0;
         logexp_base_q52 <= '0;
         logexp_delta_q52 <= '0;
         logexp_fraction <= '0;
-        logexp_offset_q52 <= '0;
-        logexp_interpolated_q52 <= '0;
-        logexp_fixed_q52 <= '0;
-        logexp_normal_magnitude <= '0;
+        logexp_acc_q52 <= '0;
         logexp_normal_exp <= '0;
         logexp_normal_sign <= 1'b0;
         logexp_normal_guard <= 1'b0;
         logexp_normal_round <= 1'b0;
         logexp_normal_sticky <= 1'b0;
-        logexp_result <= x87_empty();
         read_resp_valid <= 1'b0;
         read_resp_data <= 32'h0;
         clear_stack();
@@ -1234,7 +1235,7 @@ always_ff @(posedge clk) begin
                     end
                     if (control_word[0]) begin
                         if (!memory_math_compare)
-                            write_stack(st0_index, x87_indefinite());
+                            write_stack_indef(st0_index);
                         if (memory_math_pop)
                             pop_value();
                     end
@@ -1259,46 +1260,12 @@ always_ff @(posedge clk) begin
                                                : X87_ARITH_ADD;
                     v2_exec_owner <= EXEC_MATH;
                     v2_exec_size <= 2'd0;
-                    v2_exec_transfer <= 64'h0;
                     v2_exec_pending <= 1'b1;
                 end
             end else begin
                 push_raw_tagged(push_pending_raw, push_pending_tag);
             end
             push_pending <= 1'b0;
-        end
-
-        if (store_pending) begin
-            if (store_bcd) begin
-                v2_exec_op <= X87_CONVERT_FIST;
-                v2_exec_owner <= EXEC_STORE;
-                v2_exec_size <= 2'd2;
-                arith_operand_a <= store_source;
-                v2_exec_transfer <= 64'h0;
-                v2_exec_pending <= 1'b1;
-            end else if (!store_integer && (store_width == 2'd2)) begin
-                logic [79:0] store_m80_value;
-                store_m80_value = store_source_raw;
-                tx_state_shift <= {80'h0, store_m80_value};
-                tx_count <= 2'd3;
-                tx_last_be <= 4'h3;
-                tx_index <= 5'd0;
-                tx_kind <= TX_VALUE;
-                tx_generation_done <= 1'b0;
-                if (store_pop && (!store_source_empty || control_word[0]))
-                    pop_pending <= 1'b1;
-            end else begin
-                v2_exec_op <= store_integer ? X87_CONVERT_FIST
-                              : (store_width == 2'd0)
-                              ? X87_CONVERT_FST_M32
-                              : X87_CONVERT_FST_M64;
-                v2_exec_owner <= EXEC_STORE;
-                v2_exec_size <= store_width;
-                arith_operand_a <= store_source;
-                v2_exec_transfer <= 64'h0;
-                v2_exec_pending <= 1'b1;
-            end
-            store_pending <= 1'b0;
         end
 
         if (v2_exec_start) begin
@@ -1406,12 +1373,12 @@ always_ff @(posedge clk) begin
         end
 
         if (bcd_convert_pending) begin
-            tx_state_shift[135:0] <= {bcd_adjusted[70:0], tx_state_shift[63:0], 1'b0};
+            tx_state_shift[135:0] <= {bcd_shared_adj[70:0], tx_state_shift[63:0], 1'b0};
             bcd_shift_count <= bcd_shift_count - 7'd1;
             if (bcd_shift_count == 7'd1) begin
                 tx_state_shift <= {
                     80'h0, {bcd_sign, 7'h00,
-                            bcd_adjusted[70:0], tx_state_shift[63]}};
+                            bcd_shared_adj[70:0], tx_state_shift[63]}};
                 tx_count <= 2'd3;
                 tx_last_be <= 4'h3;
                 tx_index <= 5'd0;
@@ -1425,7 +1392,7 @@ always_ff @(posedge clk) begin
         end
 
         if (bcd_load_pending) begin
-            tx_state_shift[135:0] <= {bcd_load_adjusted, tx_state_shift[64:1]};
+            tx_state_shift[135:0] <= {bcd_shared_adj, tx_state_shift[64:1]};
             bcd_shift_count <= bcd_shift_count - 7'd1;
             if (bcd_shift_count == 7'd1) begin
                 // 18 digits fit in 60 bits: FILD m64 of the magnitude.
@@ -1453,7 +1420,7 @@ always_ff @(posedge clk) begin
         // second write-port dependency on the normal result path.
         if (fptan_push_after_result && !result_write_pending &&
             !push_pending) begin
-            schedule_push(fptan_push_value);
+            schedule_push(x87_aux_b);
             fptan_push_after_result <= 1'b0;
         end
 
@@ -1478,7 +1445,7 @@ always_ff @(posedge clk) begin
                     result_write_index <= arith_dest_index;
                     result_write_raw <= x87_to_m80(v2_exec_result);
                     result_write_pending <= 1'b1;
-                    fptan_push_value <= fptan_sincos ? v2_exec_result : x87_one();
+                    x87_aux_b <= fptan_sincos ? v2_exec_result : x87_one();
                     fptan_push_after_result <= 1'b1;
                     command_complete_pulse <= 1'b0;
                 end
@@ -1491,7 +1458,7 @@ always_ff @(posedge clk) begin
                 result_write_index <= arith_dest_index;
                 result_write_raw <= x87_to_m80(v2_exec_result);
                 result_write_pending <= 1'b1;
-                fptan_push_value <= trans_aux;
+                x87_aux_b <= trans_aux;
                 fptan_push_after_result <= 1'b1;
                 command_complete_pulse <= 1'b0;
             end else begin
@@ -1500,7 +1467,6 @@ always_ff @(posedge clk) begin
                 v2_exec_op <= X87_ARITH_DIV;
                 v2_exec_owner <= EXEC_MATH;
                 v2_exec_size <= 2'd0;
-                v2_exec_transfer <= 64'h0;
                 v2_exec_pending <= 1'b1;
                 fptan_div_pending <= 1'b1;
                 command_complete_pulse <= 1'b0;
@@ -1509,8 +1475,10 @@ always_ff @(posedge clk) begin
 
         if (v2_exec_math_done && fptan_div_pending) begin
             fptan_div_pending <= 1'b0;
-            if (!math_unmasked_exception)
+            if (!math_unmasked_exception) begin
+                x87_aux_b <= x87_one();
                 fptan_push_after_result <= 1'b1;
+            end
         end
 
         // FSCALE needs only the truncated integer part of ST(1). Shift its
@@ -1527,33 +1495,55 @@ always_ff @(posedge clk) begin
             end
         end else if (fscale_phase == FSCALE_APPLY) begin
             result_write_index <= st0_index;
-            if ((fscale_value.class_id != X87_NORMAL) &&
-                (fscale_value.class_id != X87_DENORMAL))
-                result_write_raw <= x87_to_m80(fscale_value);
+            if ((x87_aux_a.class_id != X87_NORMAL) &&
+                (x87_aux_a.class_id != X87_DENORMAL))
+                result_write_raw <= x87_to_m80(x87_aux_a);
             else if (fscale_scaled_exp >= 33'sh7fff)
-                result_write_raw <= {fscale_value.sign, 15'h7fff,
+                result_write_raw <= {x87_aux_a.sign, 15'h7fff,
                                      64'h8000_0000_0000_0000};
             else if (fscale_scaled_exp <= 0)
-                result_write_raw <= {fscale_value.sign, 79'h0};
+                result_write_raw <= {x87_aux_a.sign, 79'h0};
             else
-                result_write_raw <= {fscale_value.sign,
+                result_write_raw <= {x87_aux_a.sign,
                                      fscale_scaled_exp[14:0],
-                                     fscale_value.sig, 11'h0};
+                                     x87_aux_a.sig, 11'h0};
             result_write_pending <= 1'b1;
             fscale_phase <= FSCALE_IDLE;
+        end else if (fscale_phase == FSCALE_FXTRACT_NORM) begin
+            if (!fscale_shift[52]) begin
+                fscale_shift       <= {fscale_shift[51:0], 1'b0};
+                fscale_shift_count <= fscale_shift_count + 6'd1;
+            end else begin
+                x87_reg_t fx_dn_sig;
+                fx_dn_sig             = x87_aux_a;
+                fx_dn_sig.sig         = fscale_shift;
+                fx_dn_sig.exp         = 15'h3fff;
+                fx_dn_sig.class_id    = X87_NORMAL;
+                stack_addr_b          <= top;
+                stack_write_data_b    <= x87_to_m80(fx_dn_sig);
+                stack_write_b         <= 1'b1;
+                set_tag_b(top, x87_tag(fx_dn_sig));
+                fxtract_exp_pending   <= 1'b1;
+                v2_exec_op            <= X87_CONVERT_FILD;
+                v2_exec_owner         <= EXEC_LOAD;
+                v2_exec_size          <= 2'd0;
+                v2_exec_transfer      <= {48'h0, 16'(-16'sd16382 - $signed({10'b0, fscale_shift_count}))};
+                v2_exec_pending       <= 1'b1;
+                fscale_phase          <= FSCALE_IDLE;
+            end
         end
 
         // Keep ROM lookup, interpolation, offset, and normalization registered.
         // Normalize one bit per cycle to avoid a wide priority encoder and
         // variable shifter in these low-rate transcendental operations.
         if (logexp_phase == LOGEXP_ARGUMENT_SHIFT) begin
-            logexp_argument_shift <= logexp_argument_shift >> 1;
-            logexp_argument_shift_count <= logexp_argument_shift_count - 6'd1;
-            if (logexp_argument_shift_count == 6'd1) begin
-                logexp_address <= logexp_input.sign
-                                ? {2'b10, logexp_argument_shift[52:45]}
-                                : {2'b01, logexp_argument_shift[52:45]};
-                logexp_fraction <= logexp_argument_shift[44:37];
+            fscale_shift <= fscale_shift >> 1;
+            fscale_shift_count <= fscale_shift_count - 6'd1;
+            if (fscale_shift_count == 6'd1) begin
+                logexp_address <= x87_aux_a.sign
+                                ? {2'b10, fscale_shift[52:45]}
+                                : {2'b01, fscale_shift[52:45]};
+                logexp_fraction <= fscale_shift[44:37];
                 logexp_phase <= LOGEXP_LOOKUP;
             end
         end else if (logexp_phase == LOGEXP_LOOKUP) begin
@@ -1562,55 +1552,55 @@ always_ff @(posedge clk) begin
             logexp_base_q52 <= $signed({1'b0, logexp_data[99:46]});
             logexp_delta_q52 <= $signed(logexp_data[45:0]);
             if (logexp_fyl2x) begin
-                logexp_fraction <= logexp_input.sig[43:36];
-                logexp_offset_q52 <= x87_log2_integer_q52(logexp_input);
+                logexp_fraction <= x87_aux_a.sig[43:36];
+                logexp_acc_q52 <= x87_log2_integer_q52(x87_aux_a);
             end else begin
-                logexp_offset_q52 <= -70'sd4503599627370496;
+                logexp_acc_q52 <= -70'sd4503599627370496;
             end
             logexp_phase <= LOGEXP_INTERPOLATE;
         end else if (logexp_phase == LOGEXP_INTERPOLATE) begin
-            logexp_interpolated_q52 <= logexp_base_q52 + 55'(
-                (logexp_delta_q52 * $signed({1'b0, logexp_fraction})) >>> 8);
+            logexp_base_q52 <= logexp_base_q52 + 55'(logexp_interp_prod >>> 8);
             logexp_phase <= LOGEXP_OFFSET;
         end else if (logexp_phase == LOGEXP_OFFSET) begin
-            logexp_fixed_q52 <= logexp_offset_q52 +
-                {{15{logexp_interpolated_q52[54]}},
-                 logexp_interpolated_q52};
+            logexp_acc_q52 <= logexp_acc_q52 +
+                {{15{logexp_base_q52[54]}}, logexp_base_q52};
             logexp_phase <= LOGEXP_NORMALIZE;
         end else if (logexp_phase == LOGEXP_NORMALIZE) begin
-            if (logexp_fixed_q52 == 0) begin
-                logexp_result <= x87_zero(1'b0);
+            if (logexp_acc_q52 == 0) begin
+                x87_aux_a <= x87_zero(1'b0);
                 logexp_phase <= LOGEXP_COMMIT;
             end else begin
-                logexp_normal_magnitude <= logexp_fixed_q52[69]
-                                         ? -logexp_fixed_q52
-                                         : logexp_fixed_q52;
+                logexp_acc_q52 <= logexp_acc_q52[69]
+                                ? -logexp_acc_q52
+                                : logexp_acc_q52;
                 logexp_normal_exp <= 17'sd16383;
-                logexp_normal_sign <= logexp_fixed_q52[69];
+                logexp_normal_sign <= logexp_acc_q52[69];
                 logexp_normal_guard <= 1'b0;
                 logexp_normal_round <= 1'b0;
                 logexp_normal_sticky <= 1'b0;
                 logexp_phase <= LOGEXP_NORMALIZE_STEP;
             end
         end else if (logexp_phase == LOGEXP_NORMALIZE_STEP) begin
-            if (|logexp_normal_magnitude[69:53]) begin
-                logexp_normal_magnitude <= logexp_normal_magnitude >> 1;
+            if (|logexp_acc_q52[69:53]) begin
+                logexp_acc_q52 <= $signed({1'b0, logexp_acc_q52[69:1]});
                 logexp_normal_exp <= logexp_normal_exp + 17'sd1;
-                logexp_normal_guard <= logexp_normal_magnitude[0];
+                logexp_normal_guard <= logexp_acc_q52[0];
                 logexp_normal_round <= logexp_normal_guard;
                 logexp_normal_sticky <= logexp_normal_sticky |
                                         logexp_normal_round;
-            end else if (!logexp_normal_magnitude[52]) begin
-                logexp_normal_magnitude <= logexp_normal_magnitude << 1;
+            end else if (!logexp_acc_q52[52]) begin
+                logexp_acc_q52 <= $signed({logexp_acc_q52[68:0], 1'b0});
                 logexp_normal_exp <= logexp_normal_exp - 17'sd1;
             end else begin
-                logexp_result.sign <= logexp_normal_sign;
-                logexp_result.exp <= logexp_normal_exp[14:0];
-                logexp_result.sig <= logexp_normal_magnitude[52:0];
-                logexp_result.class_id <= X87_NORMAL;
-                logexp_result.guard_bit <= logexp_normal_guard;
-                logexp_result.round_bit <= logexp_normal_round;
-                logexp_result.sticky_bit <= logexp_normal_sticky;
+                x87_aux_a <= '{
+                    sign:       logexp_normal_sign,
+                    exp:        logexp_normal_exp[14:0],
+                    sig:        logexp_acc_q52[52:0],
+                    class_id:   X87_NORMAL,
+                    guard_bit:  logexp_normal_guard,
+                    round_bit:  logexp_normal_round,
+                    sticky_bit: logexp_normal_sticky
+                };
                 logexp_phase <= LOGEXP_COMMIT;
             end
         end else if (logexp_phase == LOGEXP_COMMIT) begin
@@ -1620,20 +1610,17 @@ always_ff @(posedge clk) begin
                 arith_write_result <= 1'b1;
                 arith_pop_count <= 2'd1;
                 arith_dest_index <= top + 3'd1;
-                arith_operand_a <= logexp_multiplier;
-                arith_operand_b <= logexp_result;
+                arith_operand_a <= x87_aux_b;
+                arith_operand_b <= x87_aux_a;
                 v2_exec_op <= X87_ARITH_MUL;
                 v2_exec_owner <= EXEC_MATH;
                 v2_exec_size <= 2'd0;
-                v2_exec_transfer <= 64'h0;
                 v2_exec_pending <= 1'b1;
             end else begin
                 result_write_index <= st0_index;
-                result_write_raw <= x87_to_m80(logexp_result);
+                result_write_raw <= x87_to_m80(x87_aux_a);
                 result_write_pending <= 1'b1;
-                if ((logexp_input.class_id != X87_ZERO) &&
-                    !((logexp_input.exp == 15'h3fff) &&
-                      (logexp_input.sig == {1'b1, 52'h0})))
+                if (logexp_f2xm1_inexact)
                     status_flags[5] <= 1'b1;
             end
         end
@@ -1649,28 +1636,25 @@ always_ff @(posedge clk) begin
                     v2_exec_op <= X87_CONVERT_FRNDINT;
                     v2_exec_owner <= EXEC_MATH;
                     v2_exec_size <= 2'd0;
-                    v2_exec_transfer <= 64'h0;
                     v2_exec_pending <= 1'b1;
                     fprem_phase <= FPREM_ROUND;
                 end
                 FPREM_ROUND: begin
-                    fprem_quotient_bits <= x87_integer_low3(v2_exec_result);
+                    fprem_quotient_bits <= poly_round_low3;
                     arith_operand_a <= v2_exec_result;
-                    arith_operand_b <= fprem_divisor;
+                    arith_operand_b <= x87_aux_b;
                     v2_exec_op <= X87_ARITH_MUL;
                     v2_exec_owner <= EXEC_MATH;
                     v2_exec_size <= 2'd0;
-                    v2_exec_transfer <= 64'h0;
                     v2_exec_pending <= 1'b1;
                     fprem_phase <= FPREM_MULTIPLY;
                 end
                 FPREM_MULTIPLY: begin
-                    arith_operand_a <= fprem_dividend;
+                    arith_operand_a <= x87_aux_a;
                     arith_operand_b <= v2_exec_result;
                     v2_exec_op <= X87_ARITH_SUB;
                     v2_exec_owner <= EXEC_MATH;
                     v2_exec_size <= 2'd0;
-                    v2_exec_transfer <= 64'h0;
                     v2_exec_pending <= 1'b1;
                     fprem_phase <= FPREM_SUBTRACT;
                 end
@@ -1696,14 +1680,13 @@ always_ff @(posedge clk) begin
                 (v2_exec_result.class_id == X87_ZERO)) begin
                 raise_invalid();
                 if (control_word[0]) begin
-                    write_stack(top + 3'd1, x87_indefinite());
+                    write_stack_indef(top + 3'd1);
                     pop_value();
                 end
                 command_complete_pulse <= 1'b1;
             end else begin
                 logexp_fyl2x <= 1'b1;
-                logexp_input <= v2_exec_result;
-                logexp_multiplier <= fyl2xp1_y;
+                x87_aux_a <= v2_exec_result;
                 logexp_address <= {2'b00, v2_exec_result.sig[51:44]};
                 logexp_phase <= LOGEXP_LOOKUP;
             end
@@ -1712,7 +1695,7 @@ always_ff @(posedge clk) begin
         // Transcendental program: each word reads A and B, runs one executor
         // operation (round to nearest, 53 bits) and writes the scratch; the
         // final word rounds per the control word and retires as the TRANS
-        // result (trans_done), with cos(x) in poly_aux.
+        // result (trans_done), with cos(x) in x87_aux_b.
         if (trans_compute) begin
             poly_phase <= POLY_LOAD_B;
             poly_pc <= trans_atan2 ? X87_POLY_ENTRY_ATAN : X87_POLY_ENTRY_SINCOS;
@@ -1729,7 +1712,6 @@ always_ff @(posedge clk) begin
         case (poly_phase)
             POLY_LOAD_B: poly_phase <= POLY_DECODE;
             POLY_DECODE: begin
-                poly_word <= x87_poly_word_t'(x87_poly_word(poly_pc));
                 poly_phase <= POLY_FETCH_A;
             end
             POLY_FETCH_A: begin
@@ -1742,23 +1724,27 @@ always_ff @(posedge clk) begin
                 end
             end
             POLY_FETCH_B: begin
-                poly_opa <= poly_opa_read;
+                x87_reg_t opa_m;
+                opa_m = poly_op_read;
                 if (poly_word.a_abs)
-                    poly_opa.sign <= 1'b0;
+                    opa_m.sign = 1'b0;
                 else if (poly_word.a_neg)
-                    poly_opa.sign <= !poly_opa_read.sign;
+                    opa_m.sign = !poly_op_read.sign;
+                x87_aux_a <= opa_m;
                 poly_phase <= POLY_ISSUE;
             end
             POLY_ISSUE: begin
                 if (poly_word.op == X87_POLY_OP_AUX) begin
-                    poly_aux <= poly_opa;
+                    x87_aux_b <= x87_aux_a;
                     poly_pc <= poly_pc + 7'd1;
                     poly_phase <= POLY_DECODE;
                 end else begin
-                    arith_operand_a <= poly_opa;
-                    arith_operand_b <= poly_opb_read;
+                    x87_reg_t opb_m;
+                    opb_m = poly_op_read;
                     if (poly_word.b_abs)
-                        arith_operand_b.sign <= 1'b0;
+                        opb_m.sign = 1'b0;
+                    arith_operand_a <= x87_aux_a;
+                    arith_operand_b <= opb_m;
                     case (poly_word.op)
                         X87_POLY_OP_ADD: v2_exec_op <= X87_ARITH_ADD;
                         X87_POLY_OP_SUB: v2_exec_op <= X87_ARITH_SUB;
@@ -1769,7 +1755,6 @@ always_ff @(posedge clk) begin
                     endcase
                     v2_exec_owner <= EXEC_MATH;
                     v2_exec_size <= 2'd0;
-                    v2_exec_transfer <= 64'h0;
                     v2_exec_pending <= 1'b1;
                     poly_final <= poly_word.final_op;
                     poly_phase <= POLY_WAIT;
@@ -1931,9 +1916,7 @@ always_ff @(posedge clk) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
                             begin
-                                result_write_index <= st0_index;
-                                result_write_raw <= x87_to_m80(x87_indefinite());
-                                result_write_pending <= 1'b1;
+                                schedule_result_indef(st0_index);
                                 command_complete_pulse <= 1'b0;
                             end
                     end else begin
@@ -1949,9 +1932,7 @@ always_ff @(posedge clk) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
                             begin
-                                result_write_index <= st0_index;
-                                result_write_raw <= x87_to_m80(x87_indefinite());
-                                result_write_pending <= 1'b1;
+                                schedule_result_indef(st0_index);
                                 command_complete_pulse <= 1'b0;
                             end
                     end else begin
@@ -2028,9 +2009,7 @@ always_ff @(posedge clk) begin
                     if (stack_empty(st0_index)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
-                            result_write_index <= st0_index;
-                            result_write_raw <= x87_to_m80(x87_indefinite());
-                            result_write_pending <= 1'b1;
+                            schedule_result_indef(st0_index);
                             command_complete_pulse <= 1'b0;
                         end
                     end else begin
@@ -2044,20 +2023,17 @@ always_ff @(posedge clk) begin
                         v2_exec_op <= X87_ARITH_SQRT;
                         v2_exec_owner <= EXEC_MATH;
                         v2_exec_size <= 2'd0;
-                        v2_exec_transfer <= 64'h0;
                         v2_exec_pending <= 1'b1;
                     end
                 end
                 X87_CMD_FPTAN: begin                   // FPTAN / FSINCOS
                     fptan_sincos <= command_decode.argument[0];
-                    fptan_push_value <= command_decode.argument[0]
-                                      ? x87_indefinite() : x87_one();
+                    x87_aux_b <= command_decode.argument[0]
+                               ? x87_indefinite() : x87_one();
                     if (stack_empty(st0_index)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
-                            result_write_index <= st0_index;
-                            result_write_raw <= x87_to_m80(x87_indefinite());
-                            result_write_pending <= 1'b1;
+                            schedule_result_indef(st0_index);
                             fptan_push_after_result <= 1'b1;
                             command_complete_pulse <= 1'b0;
                         end
@@ -2067,11 +2043,11 @@ always_ff @(posedge clk) begin
                         new_top = top - 3'd1;
                         raise_stack_fault(1'b1);
                         if (control_word[0]) begin
-                            write_stack(top, x87_indefinite());
+                            write_stack_indef(top);
                             stack_addr_b <= new_top;
-                            stack_write_data_b <= x87_to_m80(x87_indefinite());
+                            stack_write_data_b <= 80'hffff_c000_0000_0000_0000;
                             stack_write_b <= 1'b1;
-                            set_tag_b(new_top, x87_tag(x87_indefinite()));
+                            set_tag_b(new_top, 2'b10);
                             top <= new_top;
                         end
                     end else begin
@@ -2087,7 +2063,6 @@ always_ff @(posedge clk) begin
                         v2_exec_op <= X87_ARITH_TRANS;
                         v2_exec_owner <= EXEC_MATH;
                         v2_exec_size <= 2'd0;
-                        v2_exec_transfer <= 64'h0;
                         v2_exec_pending <= 1'b1;
                         fptan_trans_pending <= 1'b1;
                     end
@@ -2097,9 +2072,7 @@ always_ff @(posedge clk) begin
                         stack_empty(top + 3'd1)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
-                            result_write_index <= top + 3'd1;
-                            result_write_raw <= x87_to_m80(x87_indefinite());
-                            result_write_pending <= 1'b1;
+                            schedule_result_indef(top + 3'd1);
                             pop_tags(2'd1);
                             top <= top + 3'd1;
                             command_complete_pulse <= 1'b0;
@@ -2117,7 +2090,6 @@ always_ff @(posedge clk) begin
                         v2_exec_op <= X87_ARITH_TRANS;
                         v2_exec_owner <= EXEC_MATH;
                         v2_exec_size <= 2'd0;
-                        v2_exec_transfer <= 64'h0;
                         v2_exec_pending <= 1'b1;
                     end
                 end
@@ -2126,7 +2098,7 @@ always_ff @(posedge clk) begin
                         stack_empty(top + 3'd1)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
-                            write_stack(top + 3'd1, x87_indefinite());
+                            write_stack_indef(top + 3'd1);
                             pop_value();
                         end
                     end else if (command_decode.argument[0]) begin
@@ -2140,22 +2112,21 @@ always_ff @(posedge clk) begin
                         v2_exec_op <= X87_ARITH_ADD;
                         v2_exec_owner <= EXEC_MATH;
                         v2_exec_size <= 2'd0;
-                        v2_exec_transfer <= 64'h0;
                         v2_exec_pending <= 1'b1;
-                        fyl2xp1_y <= stack_read_data_b;
+                        x87_aux_b <= stack_read_data_b;
                         fyl2xp1_add_pending <= 1'b1;
                     end else if (stack_read_data_a.sign ||
                                  (stack_read_data_a.class_id == X87_ZERO)) begin
                         raise_invalid();
                         if (control_word[0]) begin
-                            write_stack(top + 3'd1, x87_indefinite());
+                            write_stack_indef(top + 3'd1);
                             pop_value();
                         end
                     end else begin
                         command_complete_pulse <= 1'b0;
                         logexp_fyl2x <= 1'b1;
-                        logexp_input <= stack_read_data_a;
-                        logexp_multiplier <= stack_read_data_b;
+                        x87_aux_a <= stack_read_data_a;
+                        x87_aux_b <= stack_read_data_b;
                         logexp_address <= {2'b00,
                                            stack_read_data_a.sig[51:44]};
                         logexp_phase <= LOGEXP_LOOKUP;
@@ -2165,7 +2136,7 @@ always_ff @(posedge clk) begin
                     if (stack_empty(st0_index)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
-                            write_stack(st0_index, x87_indefinite());
+                            write_stack_indef(st0_index);
                     end else if ((stack_read_data_a.exp > 15'h3fff) ||
                                  ((stack_read_data_a.exp == 15'h3fff) &&
                                   (stack_read_data_a.sig !=
@@ -2175,7 +2146,10 @@ always_ff @(posedge clk) begin
                         status_flags[10] <= 1'b0;
                         command_complete_pulse <= 1'b0;
                         logexp_fyl2x <= 1'b0;
-                        logexp_input <= stack_read_data_a;
+                        x87_aux_a <= stack_read_data_a;
+                        logexp_f2xm1_inexact <= (stack_read_data_a.class_id != X87_ZERO) &&
+                                                !((stack_read_data_a.exp == 15'h3fff) &&
+                                                  (stack_read_data_a.sig == {1'b1, 52'h0}));
                         if (stack_read_data_a.exp < 15'd16331) begin
                             logexp_address <= stack_read_data_a.sign
                                             ? 10'd512 : 10'd256;
@@ -2187,8 +2161,8 @@ always_ff @(posedge clk) begin
                             logexp_fraction <= 8'h00;
                             logexp_phase <= LOGEXP_LOOKUP;
                         end else begin
-                            logexp_argument_shift <= stack_read_data_a.sig;
-                            logexp_argument_shift_count <= 6'(
+                            fscale_shift <= stack_read_data_a.sig;
+                            fscale_shift_count <= 6'(
                                 15'd16383 - stack_read_data_a.exp);
                             logexp_phase <= LOGEXP_ARGUMENT_SHIFT;
                         end
@@ -2199,9 +2173,9 @@ always_ff @(posedge clk) begin
                         stack_empty(top + 3'd1)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
-                            write_stack(st0_index, x87_indefinite());
+                            write_stack_indef(st0_index);
                     end else begin
-                        fscale_value <= stack_read_data_a;
+                        x87_aux_a <= stack_read_data_a;
                         fscale_sign <= stack_read_data_b.sign;
                         if ((stack_read_data_a.class_id != X87_NORMAL) &&
                             (stack_read_data_a.class_id != X87_DENORMAL)) begin
@@ -2230,21 +2204,20 @@ always_ff @(posedge clk) begin
                         stack_empty(top + 3'd1)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
-                            write_stack(st0_index, x87_indefinite());
+                            write_stack_indef(st0_index);
                     end else begin
                         command_complete_pulse <= 1'b0;
                         arith_compare <= 1'b0;
                         arith_write_result <= 1'b0;
                         arith_pop_count <= 2'd0;
-                        fprem_dividend <= stack_read_data_a;
-                        fprem_divisor <= stack_read_data_b;
+                        x87_aux_a <= stack_read_data_a;
+                        x87_aux_b <= stack_read_data_b;
                         fprem_nearest <= command_decode.argument[0]; // FPREM1
                         arith_operand_a <= stack_read_data_a;
                         arith_operand_b <= stack_read_data_b;
                         v2_exec_op <= X87_ARITH_DIV;
                         v2_exec_owner <= EXEC_MATH;
                         v2_exec_size <= 2'd0;
-                        v2_exec_transfer <= 64'h0;
                         v2_exec_pending <= 1'b1;
                         fprem_phase <= FPREM_DIVIDE;
                     end
@@ -2253,9 +2226,7 @@ always_ff @(posedge clk) begin
                     if (stack_empty(st0_index)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
-                            result_write_index <= st0_index;
-                            result_write_raw <= x87_to_m80(x87_indefinite());
-                            result_write_pending <= 1'b1;
+                            schedule_result_indef(st0_index);
                             command_complete_pulse <= 1'b0;
                         end
                     end else begin
@@ -2271,7 +2242,6 @@ always_ff @(posedge clk) begin
                         v2_exec_op <= X87_ARITH_TRANS;
                         v2_exec_owner <= EXEC_MATH;
                         v2_exec_size <= 2'd0;
-                        v2_exec_transfer <= 64'h0;
                         v2_exec_pending <= 1'b1;
                     end
                 end
@@ -2279,9 +2249,7 @@ always_ff @(posedge clk) begin
                     if (stack_empty(st0_index)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
-                            result_write_index <= st0_index;
-                            result_write_raw <= x87_to_m80(x87_indefinite());
-                            result_write_pending <= 1'b1;
+                            schedule_result_indef(st0_index);
                             command_complete_pulse <= 1'b0;
                         end
                     end else begin
@@ -2294,7 +2262,6 @@ always_ff @(posedge clk) begin
                         v2_exec_owner <= EXEC_MATH;
                         v2_exec_size <= 2'd0;
                         arith_operand_a <= stack_read_data_a;
-                        v2_exec_transfer <= 64'h0;
                         v2_exec_pending <= 1'b1;
                     end
                 end
@@ -2308,14 +2275,12 @@ always_ff @(posedge clk) begin
                     x87_reg_t fx_sig;
                     logic fx_write;
                     logic fx_convert;
-                    logic [5:0] fx_lead;
 
                     new_top = top - 3'd1;
                     fx_write = control_word[0];
                     fx_convert = 1'b0;
                     fx_exp = x87_indefinite();
                     fx_sig = x87_indefinite();
-                    fx_lead = x87_leading_zeros(stack_read_data_a.sig);
                     if (stack_empty(st0_index)) begin
                         raise_stack_fault(1'b0);
                     end else if (!stack_empty(new_top)) begin
@@ -2339,11 +2304,16 @@ always_ff @(posedge clk) begin
                                 fx_exp = fx_sig;
                             end
                             X87_DENORMAL: begin
-                                status_flags[1] <= 1'b1;        // DE
-                                fx_convert = 1'b1;
-                                fx_sig.sig = stack_read_data_a.sig << fx_lead;
-                                fx_sig.exp = 15'h3fff;
-                                fx_sig.class_id = X87_NORMAL;
+                                // Normalize 1 bit/cycle via shared fscale_shift (avoids 53b LZC + barrel shift!)
+                                status_flags[1]        <= 1'b1; // DE
+                                command_complete_pulse <= 1'b0;
+                                fxtract_exp_index      <= top;
+                                top                    <= new_top;
+                                fscale_shift           <= stack_read_data_a.sig;
+                                fscale_shift_count     <= 6'd0;
+                                x87_aux_a              <= stack_read_data_a;
+                                fscale_phase           <= FSCALE_FXTRACT_NORM;
+                                fx_write               = 1'b0;
                             end
                             default: begin
                                 fx_convert = 1'b1;
@@ -2360,10 +2330,7 @@ always_ff @(posedge clk) begin
                             v2_exec_owner <= EXEC_LOAD;
                             v2_exec_size <= 2'd0;              // 16-bit integer
                             v2_exec_transfer <= {48'h0,
-                                ((stack_read_data_a.class_id == X87_DENORMAL)
-                                     ? 16'(-16'sd16382 - $signed({10'b0, fx_lead}))
-                                     : 16'($signed({1'b0, stack_read_data_a.exp}) -
-                                           16'sd16383))};
+                                16'($signed({1'b0, stack_read_data_a.exp}) - 16'sd16383)};
                             v2_exec_pending <= 1'b1;
                         end else begin
                             write_stack(top, fx_exp);
@@ -2386,8 +2353,6 @@ always_ff @(posedge clk) begin
                     tx_kind <= TX_STATE;
                     tx_generation_done <= 1'b0;
                     command_complete_pulse <= 1'b0;
-                    tx_state_shift <= pack_state_pair(
-                        stack_read_raw_a, stack_read_raw_b, top);
                 end
                 X87_CMD_RX_ENV: rx_kind <= RX_ENV;     // FLDENV
                 X87_CMD_RX_STATE: rx_kind <= RX_STATE; // FRSTOR
@@ -2405,10 +2370,9 @@ always_ff @(posedge clk) begin
                         end
                         if (control_word[0]) begin
                             if (command_decode.write_result)
-                                write_stack(
+                                write_stack_indef(
                                     command_decode.dest_sti
-                                        ? cmd_st_index : st0_index,
-                                    x87_indefinite());
+                                        ? cmd_st_index : st0_index);
                             if (command_decode.pop_count != 0) begin
                                 pop_tags(command_decode.pop_count);
                                 top <= top + command_decode.pop_count;
@@ -2419,7 +2383,6 @@ always_ff @(posedge clk) begin
                         v2_exec_op <= command_decode.exec_op;
                         v2_exec_owner <= EXEC_MATH;
                         v2_exec_size <= 2'd0;
-                        v2_exec_transfer <= 64'h0;
                         v2_exec_pending <= 1'b1;
                         arith_compare <= command_decode.compare;
                         arith_quiet_compare <= command_decode.quiet_compare;
@@ -2458,11 +2421,11 @@ always_ff @(posedge clk) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
                             stack_addr_a <= st0_index;
-                            stack_write_data_a <= x87_to_m80(x87_indefinite());
+                            stack_write_data_a <= 80'hffff_c000_0000_0000_0000;
                             stack_write_a <= 1'b1;
                             if (cmd_st_index != st0_index) begin
                                 stack_addr_b <= cmd_st_index;
-                                stack_write_data_b <= x87_to_m80(x87_indefinite());
+                                stack_write_data_b <= 80'hffff_c000_0000_0000_0000;
                                 stack_write_b <= 1'b1;
                             end
                             set_tag_a(st0_index, 2'b10);
@@ -2493,7 +2456,7 @@ always_ff @(posedge clk) begin
                     if (stack_empty(st0_index)) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
-                            write_stack(cmd_st_index, x87_indefinite());
+                            write_stack_indef(cmd_st_index);
                             if (!command_decode.argument[0])
                                 pop_value();
                         end
@@ -2520,9 +2483,10 @@ always_ff @(posedge clk) begin
                     start_store(
                         command_decode.argument[0],
                         command_decode.argument[2:1],
-                        command_decode.argument[3]);
+                        command_decode.argument[3],
+                        1'b0);
                 X87_CMD_STORE_BCD:
-                    start_bcd_store();
+                    start_store(1'b1, 2'd2, 1'b1, 1'b1);
                 default: ;
             endcase
         end
@@ -2567,7 +2531,7 @@ always_ff @(posedge clk) begin
                 end
                 RX_BCD: begin
                     if (rx_byte_count_next >= 4'd10) begin
-                        tx_state_shift <= {rx_payload_next[71:0], 64'h0};
+                        tx_state_shift <= {24'h0, rx_payload_next[71:0], 64'h0};
                         bcd_shift_count <= 7'd64;
                         bcd_load_negate <= rx_payload_next[79];
                         bcd_load_pending <= 1'b1;
@@ -2623,16 +2587,16 @@ always_ff @(posedge clk) begin
                     end else begin
                         case (rx_index)
                             5'd7, 5'd12, 5'd17, 5'd22:
-                                rx_state_shift[31:0] <=
+                                tx_state_shift[31:0] <=
                                     transfer_pop_data[31:0];
                             5'd8, 5'd13, 5'd18, 5'd23:
-                                rx_state_shift[63:32] <=
+                                tx_state_shift[63:32] <=
                                     transfer_pop_data[31:0];
                             5'd9, 5'd14, 5'd19, 5'd24:
-                                rx_state_shift[95:64] <=
+                                tx_state_shift[95:64] <=
                                     transfer_pop_data[31:0];
                             5'd10, 5'd15, 5'd20, 5'd25:
-                                rx_state_shift[127:96] <=
+                                tx_state_shift[127:96] <=
                                     transfer_pop_data[31:0];
                             5'd11: commit_state_pair(
                                 2'd0, transfer_pop_data[31:0]);

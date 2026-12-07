@@ -54,14 +54,14 @@ set_global_assignment -name SDC_FILE \
     [file join $board_dir constraints de10nano.sdc]
 
 foreach image [list \
-        [file join $cpu_dir pla_entry_rom.hex] \
-        [file join $cpu_dir pla_group_entry.hex] \
         [file join $cpu_dir boards firmware blink.hex]] {
     file copy -force $image [file join $build_dir [file tail $image]]
     set_global_assignment -name HEX_FILE $image
 }
 
 foreach image [list \
+        [file join $cpu_dir dispatch_op.mif] \
+        [file join $cpu_dir dispatch_grp.mif] \
         [file join $cpu_dir ucode.mif] \
         [file join $cpu_dir x87 x87_ucode.mif] \
         [file join $cpu_dir x87 x87_command_decode.mif] \
