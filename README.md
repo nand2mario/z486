@@ -52,15 +52,15 @@ and real 1990s VLB/PCI PCs (medians from [Phil's Ultimate VGA Benchmark Database
 
 | System | 3DBench (FPS) | PC Player (FPS) | DOOM (FPS) | Quake 1.06 (FPS) | SysInfo 7.0 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Intel 486DX-33 *(VLB/PCI, n=3)* | 26.6 | 6.6 | 15.7 | 3.8 | — |
-| ao486 *(MiSTer, 90 MHz)* | 43.8 | — | 21.0 | — | — |
-| Intel 486DX2-66 *(VLB/PCI, n=13)* | 46.1 | 10.2 | 24.2 | 6.7 | — |
-| z486 `1.x` *(`20261025`, 85 MHz)* | 60.8 | 16.5 | 35.0 | 8.4 | 161.6 |
-| Intel Pentium 60 *(PCI/VLB, n=16)* | 63.0 | 17.1 | 36.1 | 13.4 | — |
-| Intel 486DX4-100 *(VLB/PCI, n=17)* | 65.1 | 17.9 | 36.4 | 9.9 | — |
-| **z486 `main` *(`20261207`, 85 MHz)*** | **73.7** | **18.7** | **38.5** | **9.5** | **252.0** |
-| AMD Am5x86-133 *(VLB/PCI, n=33)* | 79.9 | 20.4 | 45.8 | 12.6 | — |
-| Intel Pentium 100 *(PCI, n=31)* | 91.3 | 27.5 | 54.2 | 23.0 | — |
+| Intel 486DX-33 | 26.6 | 6.6 | 15.7 | 3.8 | — |
+| ao486 (90 MHz) | 43.8 | — | 21.0 | — | — |
+| Intel 486DX2-66 | 46.1 | 10.2 | 24.2 | 6.7 | — |
+| z486 1.x (85 MHz) | 60.8 | 16.5 | 35.0 | 8.4 | 161.6 |
+| Intel Pentium 60 | 63.0 | 17.1 | 36.1 | 13.4 | — |
+| Intel 486DX4-100 | 65.1 | 17.9 | 36.4 | 9.9 | — |
+| **z486 (85 MHz)** | **73.7** | **18.7** | **38.5** | **9.5** | **252.0** |
+| AMD Am5x86-133 | 79.9 | 20.4 | 45.8 | 12.6 | — |
+| Intel Pentium 100 | 91.3 | 27.5 | 54.2 | 23.0 | — |
 
 At 85 MHz, `z486` (`main`) gains **+10% to +56%** over `1.x` (`20261025`),
 outperforms a real 100 MHz Intel 486DX4-100 and 60 MHz Pentium in integer DOS
