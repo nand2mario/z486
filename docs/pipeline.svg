@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" role="img" aria-labelledby="title desc">
+  <title id="title">z486 6-stage unified pipeline</title>
+  <desc id="desc">Six-stage unified x86 micro-op pipeline (F, D1, AG, M, E, W) with branch redirect, GPR forwarding, L1/L2 memory hierarchy, protection FSM, EU2 integer sidecar, and integrated x87 FPU.</desc>
+  <defs>
+    <marker id="a" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#475569"/></marker>
+    <marker id="ab" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#2563eb"/></marker>
+    <marker id="ag" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#16a34a"/></marker>
+    <style>
+      .box { stroke-width: 2; rx: 8; }
+      .title { font: 700 19px system-ui, -apple-system, sans-serif; fill: #0f172a; }
+      .h { font: 700 15px system-ui, -apple-system, sans-serif; fill: #0f172a; }
+      .t { font: 13px system-ui, -apple-system, sans-serif; fill: #334155; }
+      .s { font: 12px system-ui, -apple-system, sans-serif; fill: #64748b; }
+      .arr { stroke: #475569; stroke-width: 2; fill: none; marker-end: url(#a); }
+      .wire { stroke: #475569; stroke-width: 2; fill: none; }
+      .br { stroke: #2563eb; stroke-width: 1.8; stroke-dasharray: 6 4; fill: none; marker-end: url(#ab); }
+      .fw { stroke: #16a34a; stroke-width: 1.8; stroke-dasharray: 5 4; fill: none; marker-end: url(#ag); }
+    </style>
+  </defs>
+
+  <rect width="1120" height="430" fill="#ffffff"/>
+  <text x="560" y="32" text-anchor="middle" class="title">z486: 6-Stage Unified Micro-op Pipeline</text>
+
+  <!-- Branch redirect arc (E -> F) -->
+  <path d="M820 100 V68 H105 V94" class="br"/>
+  <text x="462" y="61" text-anchor="middle" class="s" fill="#2563eb">Branch redirect &amp; BTB / RSB update</text>
+
+  <!-- 6 Pipeline Stages -->
+  <g text-anchor="middle">
+    <rect x="30"  y="100" width="150" height="86" class="box" fill="#dbeafe" stroke="#2563eb"/>
+    <text x="105" y="128" class="h">F · Fetch</text>
+    <text x="105" y="150" class="t">Prefetch, BTB/RSB</text>
+    <text x="105" y="170" class="s">Loop cache</text>
+
+    <rect x="208" y="100" width="150" height="86" class="box" fill="#cffafe" stroke="#0891b2"/>
+    <text x="283" y="128" class="h">D1 · Decode</text>
+    <text x="283" y="150" class="t">x86 + 1 prefix</text>
+    <text x="283" y="170" class="s">80-bit uop ROM</text>
+
+    <rect x="386" y="100" width="150" height="86" class="box" fill="#fef3c7" stroke="#d97706"/>
+    <text x="461" y="128" class="h">AG · Addr Gen</text>
+    <text x="461" y="150" class="t">EA + MSROM</text>
+    <text x="461" y="170" class="s">L1D preread (S1)</text>
+
+    <rect x="564" y="100" width="150" height="86" class="box" fill="#ffedd5" stroke="#ea580c"/>
+    <text x="639" y="128" class="h">M · Mem / RF</text>
+    <text x="639" y="150" class="t">L1D hit + TLB</text>
+    <text x="639" y="170" class="s">GPR read</text>
+
+    <rect x="742" y="100" width="150" height="86" class="box" fill="#dcfce7" stroke="#16a34a"/>
+    <text x="817" y="128" class="h">E · Execute</text>
+    <text x="817" y="150" class="t">1c ALU / shift</text>
+    <text x="817" y="170" class="s">Branch &amp; dispatch</text>
+
+    <rect x="920" y="100" width="170" height="86" class="box" fill="#f3e8ff" stroke="#9333ea"/>
+    <text x="1005" y="128" class="h">W · Commit</text>
+    <text x="1005" y="150" class="t">GPR writeback</text>
+    <text x="1005" y="170" class="s">Posted stores &amp; SMC</text>
+  </g>
+
+  <!-- Stage arrows -->
+  <path d="M180 143 H202" class="arr"/>
+  <path d="M358 143 H380" class="arr"/>
+  <path d="M536 143 H558" class="arr"/>
+  <path d="M714 143 H736" class="arr"/>
+  <path d="M892 143 H914" class="arr"/>
+
+  <!-- Forwarding bus (E/W -> AG, M, E) -->
+  <path d="M985 186 V226 H461 V192" class="fw"/>
+  <path d="M800 186 V226" stroke="#16a34a" stroke-width="1.8" stroke-dasharray="5 4" fill="none"/>
+  <path d="M639 226 V192" class="fw"/>
+  <path d="M780 226 V192" class="fw"/>
+  <text x="725" y="244" text-anchor="middle" class="s" fill="#15803d">GPR &amp; store-to-load forwarding</text>
+
+  <!-- Clean connections to bottom units -->
+  <!-- E -> Protection, EU2, EU3 (y=262) -->
+  <path d="M835 186 V262 H460 V308" class="arr"/>
+  <path d="M715 262 V308" class="arr"/>
+  <path d="M835 262 H972 V308" class="arr"/>
+
+  <!-- Memory <-> F, AG/M (y=278), W (y=294) -->
+  <path d="M105 314 V192" class="arr"/>
+  <path d="M435 186 V278 H215 V308" class="arr"/>
+  <path d="M615 186 V278 H435" class="wire"/>
+  <path d="M1030 186 V294 H285 V308" class="arr"/>
+
+  <!-- 4 Shared Functional / Memory Units -->
+  <g text-anchor="middle">
+    <rect x="30"  y="314" width="290" height="82" class="box" fill="#e0f2fe" stroke="#0369a1"/>
+    <text x="175" y="344" class="h">Caches, TLB &amp; Bus</text>
+    <text x="175" y="366" class="t">8K L1I · 8K VIPT L1D · 32K L2</text>
+    <text x="175" y="384" class="s">128-entry TLB, page walker, SDRAM</text>
+
+    <rect x="345" y="314" width="230" height="82" class="box" fill="#f1f5f9" stroke="#475569"/>
+    <text x="460" y="344" class="h">Protection FSM</text>
+    <text x="460" y="366" class="t">Segments, gates, TSS, V86</text>
+    <text x="460" y="384" class="s">Precise faults &amp; interrupts</text>
+
+    <rect x="600" y="314" width="230" height="82" class="box" fill="#fefce8" stroke="#ca8a04"/>
+    <text x="715" y="344" class="h">EU2 Int Sidecar</text>
+    <text x="715" y="366" class="t">DSP MUL · DIV · bit / string</text>
+    <text x="715" y="384" class="s">Multi-cycle integer ops</text>
+
+    <rect x="855" y="314" width="235" height="82" class="box" fill="#fae8ff" stroke="#a21caf"/>
+    <text x="972" y="344" class="h">EU3 x87 FPU</text>
+    <text x="972" y="366" class="t">Direct dispatch · 0c FXCH</text>
+    <text x="972" y="384" class="s">DSP shifters · int/FDIV overlap</text>
+  </g>
+</svg>
