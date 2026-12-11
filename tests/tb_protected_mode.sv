@@ -184,6 +184,7 @@ module tb_protected_mode #(
 
     // Configurable memory latency
     int        mem_latency = 1;
+    int        wr_latency = 0;
     int        mem_beat_gap = 0;
     int        rd_wait_count = 0;
     reg [31:0] rd_byte_addr = 32'd0;
@@ -255,7 +256,9 @@ module tb_protected_mode #(
                 rd_remaining <= (mem_latency <= 1 && bl > 8'd1) ? (bl - 8'd1) : bl;
                 ready        <= (mem_latency <= 1 && bl <= 8'd1);
             end else begin
-                ready <= 1'b1;
+                ready <= (!io && wr_latency > 0) ? 1'b0 : 1'b1;
+                if (!io && wr_latency > 0)
+                    rd_wait_count <= wr_latency;
                 if (io) begin
                     logic [15:0] port;
                     port = {addr[15:2], 2'b00};
@@ -381,6 +384,7 @@ module tb_protected_mode #(
         void'($value$plusargs("cycles=%d", max_cycles));
         void'($value$plusargs("mem_beat_gap=%d", mem_beat_gap));
         void'($value$plusargs("mem_latency=%d", mem_latency));
+        void'($value$plusargs("wr_latency=%d", wr_latency));
         if ($test$plusargs("continue_on_hlt")) stop_on_hlt = 1'b0;
 
         if (!$value$plusargs("eip=%d", eip_arg)) eip_arg = 0;
@@ -542,10 +546,13 @@ module tb_protected_mode #(
                     begin
                         int unsigned depth, k, slot;
                         depth = $size(dut.memory_inst.cache_unit_inst.dcache_inst.storeq_valid);
-                        if (valid && ready && !rd_busy && write && !io)
+                        // Oldest -> newest pending stores not yet committed to mem[]:
+                        // 1. In-flight external bus write (completing on this edge or waiting for ready)
+                        if (valid && write && !io)
                             for (int b = 0; b < 4; b++)
                                 if (be[b])
                                     pend[{addr, 2'b00} + b] = dout[8*b +: 8];
+                        // 2. Store buffer entries in FIFO program order (tail .. head-1)
                         for (k = 0; k < depth; k++) begin
                             slot = (dut.memory_inst.cache_unit_inst.dcache_inst.storeq_tail + k) % depth;
                             if (dut.memory_inst.cache_unit_inst.dcache_inst.storeq_valid[slot])
@@ -554,14 +561,13 @@ module tb_protected_mode #(
                                         pend[{dut.memory_inst.cache_unit_inst.dcache_inst.storeq_addr[slot], 2'b00} + b] =
                                             dut.memory_inst.cache_unit_inst.dcache_inst.storeq_data[slot][8*b +: 8];
                         end
-                        if (dut.memory_inst.cache_unit_inst.dcache_inst.state == 3'd2 &&
-                            dut.memory_inst.cache_unit_inst.dcache_inst.req_valid_r &&
-                            dut.memory_inst.cache_unit_inst.dcache_inst.req_write_r &&
-                            !dut.memory_inst.cache_unit_inst.dcache_inst.req_protect_write_r)
+                        // 3. W-stage store (accepted on previous clock, enqueuing on this edge)
+                        if (dut.memory_inst.cache_unit_inst.dcache_inst.w_valid_r &&
+                            !dut.memory_inst.cache_unit_inst.dcache_inst.w_protect_r)
                             for (int b = 0; b < 4; b++)
-                                if (dut.memory_inst.cache_unit_inst.dcache_inst.req_be_r[b])
-                                    pend[{dut.memory_inst.cache_unit_inst.dcache_inst.req_addr_r[31:2], 2'b00} + b] =
-                                        dut.memory_inst.cache_unit_inst.dcache_inst.req_din_r[8*b +: 8];
+                                if (dut.memory_inst.cache_unit_inst.dcache_inst.w_be_r[b])
+                                    pend[{dut.memory_inst.cache_unit_inst.dcache_inst.w_addr_r[31:2], 2'b00} + b] =
+                                        dut.memory_inst.cache_unit_inst.dcache_inst.w_data_r[8*b +: 8];
                     end
                     for (int r = 0; r < checksum_count; r++) begin
                         checksum[r] = 64'hcbf29ce484222325;
@@ -642,8 +648,8 @@ module tb_protected_mode #(
                     if (dut.ex_vipt_hit) prof_vipt_ld_hit <= prof_vipt_ld_hit + 1;
                     else prof_vipt_ld_miss <= prof_vipt_ld_miss + 1;
                 end
-                if (dut.ex_vipt_store_req) begin
-                    if (dut.ex_vipt_hit) prof_vipt_st_hit <= prof_vipt_st_hit + 1;
+                if (dut.e_pre_st_req_w) begin
+                    if (dut.e_pre_st_hit_w) prof_vipt_st_hit <= prof_vipt_st_hit + 1;
                     else prof_vipt_st_miss <= prof_vipt_st_miss + 1;
                 end
                 if (dut.mmu_inst.ic_fast_done) prof_ic_fast <= prof_ic_fast + 1;

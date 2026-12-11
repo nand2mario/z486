@@ -314,6 +314,8 @@ def run_simulation(test_name, test_config, hex_file, code_phys_base, verbose=Fal
         cmd.append("+expect_triple_fault")
     if 'mem_latency' in test_config:
         cmd.append(f"+mem_latency={test_config['mem_latency']}")
+    if 'wr_latency' in test_config:
+        cmd.append(f"+wr_latency={test_config['wr_latency']}")
 
     # Segment descriptor cache parameters
     seg_cache = test_config.get('seg_cache', {})

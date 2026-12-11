@@ -164,7 +164,8 @@ module tb_z486 #(
             #1;
             k = 0;
             while (k < 64 &&
-                   (dut.memory_inst.cache_unit_inst.dcache_inst.storeq_count != 0 ||
+                   (!dut.memory_inst.dcache_stores_drained ||
+                    dut.memory_inst.cache_unit_inst.dcache_inst.storeq_count != 0 ||
                     dut.memory_inst.cache_unit_inst.dcache_inst.storeq_draining ||
                     dut.memory_inst.cache_unit_inst.dcache_inst.mem_valid_r ||
                     dut.memory_inst.bus_unit_inst.dcache_direct_req ||
@@ -186,7 +187,7 @@ module tb_z486 #(
             $display("RESULT REG: esp=0x%08x ebp=0x%08x esi=0x%08x edi=0x%08x",
                      dut.ESP, dut.EBP, dut.ESI, dut.EDI);
             $display("RESULT REG: eflags=0x%08x cs=0x%04x ds=0x%04x es=0x%04x ss=0x%04x",
-                     dut.EFLAGS, dut.CS, dut.DS, dut.ES, dut.SS);
+                     dut.eflags_arch, dut.CS, dut.DS, dut.ES, dut.SS);
             $display("RESULT REG: fs=0x%04x gs=0x%04x ip=0x%08x",
                      dut.FS, dut.GS, stop_after_first ? dut.debug_ip : dut.EIP);
             $display("RESULT SEG: cs base=0x%08x limit=0x%05x flags=0x%04x",

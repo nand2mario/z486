@@ -1,0 +1,16 @@
+{
+  "asm": "x87_fscale_pseudodenorm.asm",
+  "requires_x87": true,
+  "start_mode": "protected",
+  "cr0": "0x00000011",
+  "cr3": 0,
+  "eip": 0,
+  "seg_cache": {
+    "CS": { "base": "0x10000", "limit": "0xfffff", "flags": "0xa9e0" },
+    "DS": { "base": "0x10000", "limit": "0xfffff", "flags": "0x29e0" },
+    "SS": { "base": "0x10000", "limit": "0xfffff", "flags": "0x29e0" },
+    "ES": { "base": "0x10000", "limit": "0xfffff", "flags": "0x29e0" },
+    "FS": { "base": "0x10000", "limit": "0xfffff", "flags": "0x29e0" },
+    "GS": { "base": "0x10000", "limit": "0xfffff", "flags": "0x29e0" }
+  }
+}
