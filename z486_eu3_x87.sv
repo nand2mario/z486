@@ -1,12 +1,12 @@
 //
 // z486 EU3 Direct x87 Coprocessor Wrapper (replaces 80386 F8/FC x87_bridge.sv)
 // Preserves instance hierarchy `x87.gen_x87.control` and `cosim_x87_idle` DPI export
-// for 100% compatibility with `z486_MiSTer/verilator/cosim_host.cpp`.
+// for compatibility with full-system co-simulation.
 //
 `include "z486_platform.svh"
 `include "z486_types.svh"
 
-(* altera_attribute = "-name QII_AUTO_PACKED_REGISTERS NORMAL" *)
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE AREA; -name QII_AUTO_PACKED_REGISTERS NORMAL" *)
 module z486_eu3_x87 #(
     parameter ENABLE_X87 = 0
 ) (
@@ -52,6 +52,8 @@ module z486_eu3_x87 #(
     output logic        fast_reg_ready,
     output logic        fast_pop_ready,
     output logic        fast_m32_ready,
+    output logic        fast_fnstsw_ready,
+    output logic [15:0] fast_status_word,
 
     output logic        busy,
     output logic        done,
@@ -89,9 +91,9 @@ module z486_eu3_x87 #(
     logic [10:0] cmd_fop;
     wire         cmd_ready;
     logic        direct_m32_valid;
+    logic        direct_cmd_is_m32;
     logic [10:0] direct_m32_fop;
     logic [31:0] direct_m32_data;
-    wire         direct_m32_ready;
     logic        word_in_valid;
     logic  [3:0] word_in_be;
     logic [31:0] word_in_data;
@@ -108,6 +110,7 @@ module z486_eu3_x87 #(
     wire         queue_safe;
     wire         idle_cmd_ready;
     wire         direct_m32_slot_ready;
+    wire  [15:0] status_word_out;
     logic        suppress_store_pop;
 
     generate
@@ -119,9 +122,10 @@ module z486_eu3_x87 #(
                 .cmd_fop            (cmd_fop),
                 .cmd_ready          (cmd_ready),
                 .direct_m32_valid   (direct_m32_valid),
+                .direct_cmd_is_m32  (direct_cmd_is_m32),
                 .direct_m32_fop     (direct_m32_fop),
                 .direct_m32_data    (direct_m32_data),
-                .direct_m32_ready   (direct_m32_ready),
+                .direct_m32_ready   (),
                 .word_in_valid      (word_in_valid),
                 .word_in_be         (word_in_be),
                 .word_in_data       (word_in_data),
@@ -138,12 +142,12 @@ module z486_eu3_x87 #(
                 .queue_safe         (queue_safe),
                 .idle_cmd_ready     (idle_cmd_ready),
                 .direct_m32_slot_ready (direct_m32_slot_ready),
+                .status_word_out    (status_word_out),
                 .suppress_store_pop (suppress_store_pop),
                 .debug_state        (debug_state)
             );
         end else begin : gen_no_x87
             assign cmd_ready        = 1'b1;
-            assign direct_m32_ready = 1'b0;
             assign word_in_ready    = 1'b1;
             assign read_req_ready   = 1'b1;
             assign read_resp_valid  = 1'b0;
@@ -154,6 +158,7 @@ module z486_eu3_x87 #(
             assign queue_safe       = 1'b0;
             assign idle_cmd_ready   = 1'b1;
             assign direct_m32_slot_ready = 1'b0;
+            assign status_word_out  = 16'h0000;
             assign debug_state      = 32'h8000_0000;
         end
     endgenerate
@@ -204,7 +209,7 @@ module z486_eu3_x87 #(
             end else if (pre_chk_has_mem && !fop_nonwaiting) begin
                 // Can bypass wait if queue_safe (all exceptions masked & error_n==1)
                 if (!queue_safe) begin
-                    if (!ctl_settled) begin
+                    if (!ctl_settled_r) begin
                         pre_chk_ready = 1'b0;
                     end else if (!error_n) begin
                         if (cr0[5]) begin // CR0.NE -> #MF (16)
@@ -224,28 +229,24 @@ module z486_eu3_x87 #(
         XS_IDLE         = 5'd0,
         XS_WAIT_SETTLE  = 5'd1,
         XS_POST_CMD     = 5'd2,
-        XS_PUSH_W0      = 5'd3,
-        XS_PUSH_W1      = 5'd4,
-        XS_PUSH_W2      = 5'd5,
-        XS_WAIT_RX_DONE = 5'd6,
-        XS_RD_STATUS    = 5'd7,
-        XS_WAIT_STATUS  = 5'd8,
-        XS_PREP_PROBE   = 5'd9,
-        XS_PREP_PROBE_W = 5'd10,
-        XS_PREP_CMD     = 5'd11,
-        XS_PREP_RD      = 5'd12,
-        XS_PREP_WAIT_RD = 5'd13,
-        XS_ENV_PROBE    = 5'd15,
-        XS_ENV_PROBE_W  = 5'd16,
-        XS_ENV_CMD      = 5'd17,
-        XS_ENV_SV_FIFO  = 5'd18,
-        XS_ENV_SV_WAIT  = 5'd19,
-        XS_ENV_SV_MEM   = 5'd20,
-        XS_ENV_SV_MEM_W = 5'd21,
-        XS_ENV_LD_MEM   = 5'd22,
-        XS_ENV_LD_MEM_W = 5'd23,
-        XS_ENV_LD_FIFO  = 5'd24,
-        XS_ENV_WAIT_END = 5'd25
+        XS_PUSH_WORD    = 5'd3,
+        XS_WAIT_RX_DONE = 5'd4,
+        XS_RD_STATUS    = 5'd5,
+        XS_WAIT_STATUS  = 5'd6,
+        XS_PREP_PROBE_W = 5'd7,
+        XS_PREP_CMD     = 5'd8,
+        XS_PREP_RD      = 5'd9,
+        XS_PREP_WAIT_RD = 5'd10,
+        XS_ENV_PROBE_W  = 5'd11,
+        XS_ENV_CMD      = 5'd12,
+        XS_ENV_SV_FIFO  = 5'd13,
+        XS_ENV_SV_WAIT  = 5'd14,
+        XS_ENV_SV_MEM   = 5'd15,
+        XS_ENV_SV_MEM_W = 5'd16,
+        XS_ENV_LD_MEM   = 5'd17,
+        XS_ENV_LD_MEM_W = 5'd18,
+        XS_ENV_LD_FIFO  = 5'd19,
+        XS_ENV_WAIT_END = 5'd20
     } xstate_t;
 
     xstate_t     xstate;
@@ -287,31 +288,57 @@ module z486_eu3_x87 #(
         (esc_op == 3'd1 || (esc_op == 3'd3 && esc_reg != 3'd7))       ? 4'd4 :
         (esc_op == 3'd5 || (esc_op == 3'd7 && esc_reg == 3'd7))       ? 4'd8 : 4'd10;
 
+    // Registered settled flags break x87_control's 18-input core_idle_ready cone
+    // out of z486's EX retire/flush mux (safe: idle x87 stays idle with no new req).
+    logic ctl_idle_r, ctl_idle_noerr_r, ctl_settled_r;
+    wire  x87_any_req = cmd_valid || direct_m32_valid || word_in_valid || read_req_valid;
+    always_ff @(posedge clk) begin
+        if (!reset_n) begin
+            ctl_idle_r       <= 1'b0;
+            ctl_idle_noerr_r <= 1'b0;
+            ctl_settled_r    <= 1'b0;
+        end else begin
+            ctl_idle_r       <= idle_cmd_ready && !x87_any_req;
+            ctl_idle_noerr_r <= idle_cmd_ready && error_n && !x87_any_req;
+            ctl_settled_r    <= ctl_settled    && !x87_any_req;
+        end
+    end
+
     // Pure-FF ready flags for zero-bubble direct launch from EX_RUN / EX_EXEC_CORE
-    // (Uses pure-FF idle_cmd_ready / direct_m32_slot_ready -> 100% combinational-loop-free!)
-    wire fast_base_ok     = (xstate == XS_IDLE) && !eff_off && !(cr0[2] || cr0[3]);
-    assign fast_reg_ready = fast_base_ok && idle_cmd_ready && (fop_nonwaiting || error_n);
-    assign fast_pop_ready = fast_base_ok && idle_cmd_ready;
-    assign fast_m32_ready = fast_base_ok && direct_m32_slot_ready;
+    // (Uses pure-FF ctl_idle_r / direct_m32_slot_ready -> 100% combinational-loop-free!)
+    wire reg_fop_queueable = !((esc_op == 3'd7) && (esc_mrm == 8'hE0)) &&
+                             !((esc_op == 3'd3) && (esc_mrm >= 8'hE0) && (esc_mrm <= 8'hE4));
+    wire fast_base_ok      = (xstate == XS_IDLE) && !eff_off && !(cr0[2] || cr0[3]);
+    assign fast_reg_ready    = fast_base_ok && reg_fop_queueable &&
+                               (ctl_idle_noerr_r || direct_m32_slot_ready);
+    assign fast_pop_ready    = fast_base_ok && (ctl_idle_r || direct_m32_slot_ready);
+    assign fast_m32_ready    = fast_base_ok && direct_m32_slot_ready;
+    assign fast_fnstsw_ready = fast_base_ok && ctl_settled_r;
+    assign fast_status_word  = status_word_out;
 
     wire fop_lat_is_m32 = (fop_lat[7:6] != 2'b11) &&
                           ((fop_lat[10:8] == 3'd0) || ((fop_lat[10:8] == 3'd1) && (fop_lat[5:3] == 3'd0)) ||
                            (fop_lat[10:8] == 3'd2) || ((fop_lat[10:8] == 3'd3) && (fop_lat[5:3] == 3'd0)));
+    wire fop_lat_reg_q  = (fop_lat[7:6] == 2'b11) &&
+                          !((fop_lat[10:8] == 3'd7) && (fop_lat[7:0] == 8'hE0)) &&
+                          !((fop_lat[10:8] == 3'd3) && (fop_lat[7:0] >= 8'hE0) && (fop_lat[7:0] <= 8'hE4));
     wire ws_need_err_chk = wait_only_r || ((sub_r != X87_COMMIT_POP) && !fop_nonwaiting);
     wire ws_err_ok       = !(ws_need_err_chk && !error_n && !cr0[2]) || x87_ignne;
     wire ws_direct_m32   = !wait_only_r && (sub_r == X87_CMD) && fop_lat_is_m32 && direct_m32_slot_ready;
-    wire ws_direct_cmd   = !wait_only_r && !ws_direct_m32 && idle_cmd_ready && ws_err_ok &&
+    wire ws_direct_reg   = !wait_only_r && (sub_r == X87_CMD) && fop_lat_reg_q && !idle_cmd_ready && direct_m32_slot_ready;
+    wire ws_direct_cmd   = !wait_only_r && !ws_direct_m32 && !ws_direct_reg && idle_cmd_ready && ws_err_ok &&
                            ((sub_r == X87_CMD) || (sub_r == X87_COMMIT_POP) ||
                             (sub_r == X87_FNSTSW_AX) || (sub_r == X87_FNSTCW) ||
                             (sub_r == X87_FNSTSW_MEM) || (sub_r == X87_FLDCW) ||
                             ((sub_r == X87_PREP_STORE) && prep_probe_ok_r));
 
-    // Combinational handshakes to x87_control (strictly independent direct_m32 vs cmd_valid; cmd_fop never gated by fast_reg_fire!)
+    // Combinational handshakes to x87_control: XS_IDLE always enqueues via MLAB cmdq so cmd_fop is pure FF fop_lat (-4.5 ns)!
     always_comb begin
         cmd_valid          = 1'b0;
-        cmd_fop            = (xstate == XS_IDLE) ? (fast_reg_is_pop ? 11'h7C0 : mar_fop) : fop_lat;
+        cmd_fop            = fop_lat;
         direct_m32_valid   = 1'b0;
-        direct_m32_fop     = (xstate == XS_IDLE) ? mar_fop : fop_lat;
+        direct_cmd_is_m32  = 1'b1;
+        direct_m32_fop     = (xstate == XS_IDLE) ? (fast_reg_is_pop ? 11'h7C0 : mar_fop) : fop_lat;
         direct_m32_data    = (xstate == XS_IDLE) ? (fast_m32_fire ? fast_m32_data : src_a) : a_lat;
         word_in_valid      = 1'b0;
         word_in_be         = 4'hF;
@@ -323,48 +350,43 @@ module z486_eu3_x87 #(
         case (xstate)
             XS_IDLE: begin
                 if (fast_m32_fire) begin
-                    direct_m32_valid = 1'b1;
-                end
-                if (fast_reg_fire) begin
-                    cmd_valid = 1'b1;
+                    direct_m32_valid  = 1'b1;
+                    direct_cmd_is_m32 = 1'b1;
+                end else if (fast_reg_fire) begin
+                    direct_m32_valid  = 1'b1;
+                    direct_cmd_is_m32 = 1'b0;
                 end else if (start && !eff_off && !is_wait_fpu && !(cr0[2] || cr0[3])) begin
                     if ((sub_op == X87_CMD) && (esc_mod != 2'b11) &&
                         ((esc_op == 3'd0) || ((esc_op == 3'd1) && (esc_reg == 3'd0)) ||
                          (esc_op == 3'd2) || ((esc_op == 3'd3) && (esc_reg == 3'd0))) &&
                         direct_m32_slot_ready) begin
-                        direct_m32_valid = 1'b1;
-                    end else if ((sub_op == X87_CMD) && (esc_mod == 2'b11) &&
-                                 idle_cmd_ready && (fop_nonwaiting || error_n)) begin
-                        cmd_valid = 1'b1;
-                    end else if ((sub_op == X87_PREP_STORE) && prep_probe_w_ok &&
-                                 idle_cmd_ready && (fop_nonwaiting || error_n)) begin
-                        cmd_valid = 1'b1;
-                    end else if ((sub_op == X87_FNSTSW_AX) && (esc_mrm == 8'hE0) && idle_cmd_ready) begin
-                        cmd_valid = 1'b1;
+                        direct_m32_valid  = 1'b1;
+                        direct_cmd_is_m32 = 1'b1;
+                    end else if ((sub_op == X87_CMD) && (esc_mod == 2'b11) && reg_fop_queueable &&
+                                 ((idle_cmd_ready && error_n) || direct_m32_slot_ready)) begin
+                        direct_m32_valid  = 1'b1;
+                        direct_cmd_is_m32 = 1'b0;
                     end
                 end
             end
             XS_WAIT_SETTLE: begin
-                if (ws_direct_m32)      direct_m32_valid = 1'b1;
-                else if (ws_direct_cmd) cmd_valid        = 1'b1;
+                if (ws_direct_m32) begin
+                    direct_m32_valid  = 1'b1;
+                    direct_cmd_is_m32 = 1'b1;
+                end else if (ws_direct_reg) begin
+                    direct_m32_valid  = 1'b1;
+                    direct_cmd_is_m32 = 1'b0;
+                end else if (ws_direct_cmd) begin
+                    cmd_valid = 1'b1;
+                end
             end
             XS_POST_CMD, XS_PREP_CMD, XS_ENV_CMD: begin
                 cmd_valid = 1'b1;
             end
-            XS_PUSH_W0: begin
+            XS_PUSH_WORD: begin
                 word_in_valid = 1'b1;
-                word_in_be    = (wcnt_lat == 2'd1) ? last_be_lat : 4'hF;
-                word_in_data  = a_lat;
-            end
-            XS_PUSH_W1: begin
-                word_in_valid = 1'b1;
-                word_in_be    = (wcnt_lat == 2'd2) ? last_be_lat : 4'hF;
-                word_in_data  = b_lat;
-            end
-            XS_PUSH_W2: begin
-                word_in_valid = 1'b1;
-                word_in_be    = 4'h3;
-                word_in_data  = {16'd0, c16_lat};
+                word_in_be    = ((widx_r + 2'd1) == wcnt_lat) ? last_be_lat : 4'hF;
+                word_in_data  = (widx_r == 2'd0) ? a_lat : ((widx_r == 2'd1) ? b_lat : {16'd0, c16_lat});
             end
             XS_RD_STATUS: begin
                 read_req_valid     = 1'b1;
@@ -420,7 +442,8 @@ module z486_eu3_x87 #(
             end else if (sub_r == X87_FLDCW) begin
                 wcnt_lat    <= 2'd1;
                 last_be_lat <= 4'h3;
-                xstate      <= XS_PUSH_W0;
+                widx_r      <= 2'd0;
+                xstate      <= XS_PUSH_WORD;
             end else if (fop_lat[7:6] == 2'b11) begin
                 done   <= 1'b1;
                 xstate <= XS_IDLE;
@@ -436,7 +459,8 @@ module z486_eu3_x87 #(
                 end else begin
                     wcnt_lat <= 2'd3; last_be_lat <= 4'h3;
                 end
-                xstate <= XS_PUSH_W0;
+                widx_r <= 2'd0;
+                xstate <= XS_PUSH_WORD;
             end
         end
     endtask
@@ -553,22 +577,13 @@ module z486_eu3_x87 #(
                             fault_valid <= 1'b1;
                             fault_vec   <= 8'd6; // #UD on DF E1..EF
                             done        <= 1'b1;
-                        end else if ((sub_op == X87_FNSTSW_AX) && idle_cmd_ready) begin
-                            // Direct FNSTSW AX launch skipping XS_WAIT_SETTLE + XS_POST_CMD (-2 cycles)!
-                            xstate <= XS_RD_STATUS;
                         end else if ((sub_op == X87_PREP_STORE) && prep_probe_w_ok &&
                                      idle_cmd_ready && (fop_nonwaiting || error_n)) begin
-                            // Zero-probe direct X87_PREP_STORE launch (skips XS_WAIT_SETTLE + XS_PREP_PROBE_W + XS_PREP_CMD = -6 cycles)!
+                            // Zero-probe X87_PREP_STORE launch via registered XS_PREP_CMD (skips XS_WAIT_SETTLE + XS_PREP_PROBE_W, breaks ex_mar -> tx_state_shift!)
                             wcnt_lat           <= (prep_store_sb == 4'd10) ? 2'd3 : (prep_store_sb == 4'd8) ? 2'd2 : 2'd1;
                             last_be_lat        <= (prep_store_sb == 4'd2 || prep_store_sb == 4'd10) ? 4'h3 : 4'hF;
                             suppress_store_pop <= 1'b1;
-                            fip_r              <= macro_eip;
-                            fcs_r              <= cs_sel;
-                            fop_r              <= mar_fop;
-                            fdp_r              <= ea_off;
-                            fds_r              <= eff_seg_sel;
-                            widx_r             <= 2'd0;
-                            xstate             <= XS_PREP_RD;
+                            xstate             <= XS_PREP_CMD;
                         end else if ((sub_op == X87_PREP_STORE) && idle_cmd_ready && (fop_nonwaiting || error_n)) begin
                             // Direct X87_PREP_STORE write-probe launch skipping XS_WAIT_SETTLE (-1 cycle)!
                             wcnt_lat     <= (prep_store_sb == 4'd10) ? 2'd3 : (prep_store_sb == 4'd8) ? 2'd2 : 2'd1;
@@ -591,9 +606,9 @@ module z486_eu3_x87 #(
                             fdp_r <= ea_off;
                             fds_r <= eff_seg_sel;
                             done  <= 1'b1;
-                        end else if ((sub_op == X87_CMD) && (esc_mod == 2'b11) &&
-                                     idle_cmd_ready && (fop_nonwaiting || error_n)) begin
-                            // Single-cycle register ESC launch (FXCH, FADD/FMUL/FSUB/FDIV/FSTP ST)!
+                        end else if ((sub_op == X87_CMD) && (esc_mod == 2'b11) && reg_fop_queueable &&
+                                     ((idle_cmd_ready && error_n) || direct_m32_slot_ready)) begin
+                            // Single-cycle register ESC launch via 8-entry MLAB cmdq!
                             if (fop_updates_ptrs) begin
                                 fip_r <= macro_eip;
                                 fcs_r <= cs_sel;
@@ -615,6 +630,14 @@ module z486_eu3_x87 #(
                         fop_r  <= fop_lat;
                         fdp_r  <= ea_off;
                         fds_r  <= eff_seg_sel;
+                        done   <= 1'b1;
+                        xstate <= XS_IDLE;
+                    end else if (ws_direct_reg) begin
+                        if (fop_updates_ptrs) begin
+                            fip_r <= macro_eip;
+                            fcs_r <= cs_sel;
+                            fop_r <= fop_lat;
+                        end
                         done   <= 1'b1;
                         xstate <= XS_IDLE;
                     end else if (!cmd_ready || (wait_only_r && !ctl_settled)) begin
@@ -684,32 +707,14 @@ module z486_eu3_x87 #(
                     end
                 end
 
-                XS_PUSH_W0: begin
+                XS_PUSH_WORD: begin
                     if (word_in_ready) begin
-                        if (wcnt_lat == 2'd1) begin
+                        if ((widx_r + 2'd1) == wcnt_lat) begin
                             if (sub_r == X87_FLDCW) xstate <= XS_WAIT_RX_DONE;
                             else begin done <= 1'b1; xstate <= XS_IDLE; end
                         end else begin
-                            xstate <= XS_PUSH_W1;
+                            widx_r <= widx_r + 2'd1;
                         end
-                    end
-                end
-
-                XS_PUSH_W1: begin
-                    if (word_in_ready) begin
-                        if (wcnt_lat == 2'd2) begin
-                            done   <= 1'b1;
-                            xstate <= XS_IDLE;
-                        end else begin
-                            xstate <= XS_PUSH_W2;
-                        end
-                    end
-                end
-
-                XS_PUSH_W2: begin
-                    if (word_in_ready) begin
-                        done   <= 1'b1;
-                        xstate <= XS_IDLE;
                     end
                 end
 

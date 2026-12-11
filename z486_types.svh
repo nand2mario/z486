@@ -22,7 +22,7 @@ localparam int EFL_BIT_AC = 18;
 localparam logic [31:0] EFL_486_MASK = 32'h0007_7FD5;
 localparam logic [31:0] EFL_FIXED    = 32'h0000_0002;
 
-// Segment cache indices (matches z486.h & cosim86)
+// Segment cache indices
 localparam logic [2:0] ZSEG_ES   = 3'd0;
 localparam logic [2:0] ZSEG_CS   = 3'd1;
 localparam logic [2:0] ZSEG_SS   = 3'd2;
@@ -66,21 +66,15 @@ typedef struct packed {
     logic        pfx_0f;
     logic [7:0]  opcode;
     logic        has_modrm;
-    logic [7:0]  modrm;
     logic [1:0]  mod;
     logic [2:0]  reg_f;
     logic [2:0]  rm;
-    logic        has_sib;
-    logic [7:0]  sib;
     logic        osz32;
     logic        asz32;
-    logic        seg_ovr_valid;
-    logic [2:0]  seg_ovr;
-    logic [2:0]  default_seg;
+    logic [2:0]  eff_data_seg;
     logic [1:0]  rep_pfx;    // 0=none, 2=F2, 3=F3
     logic        lock_pfx;
-    logic [3:0]  insn_len;   // 1..15 (0 = >15 length fault)
-    logic        len_gt15;
+    logic [3:0]  insn_len;   // 1..15
     logic        moffs;
     logic [2:0]  sreg_idx;
     logic [31:0] disp;
@@ -97,16 +91,21 @@ typedef struct packed {
     logic [2:0] bs_idx;
 } z486_ea_ctl_t;
 
-function automatic z486_ea_ctl_t z486_predecode_ea_ctl(input z486_mar_t m);
+function automatic z486_ea_ctl_t z486_predecode_ea_ctl(
+    input logic       has_sib,
+    input logic [7:0] sib,
+    input logic [1:0] mod,
+    input logic [2:0] rm
+);
     z486_ea_ctl_t c;
     logic [2:0] ix, bs;
     logic       has_bs;
     begin
-        ix     = m.sib[5:3];
-        bs     = m.sib[2:0];
-        has_bs = !(m.mod == 2'd0 && bs == 3'd5);
-        if (m.has_sib) begin
-            c.sc     = m.sib[7:6];
+        ix     = sib[5:3];
+        bs     = sib[2:0];
+        has_bs = !(mod == 2'd0 && bs == 3'd5);
+        if (has_sib) begin
+            c.sc     = sib[7:6];
             // 386/z486 SIB scale-to-base (`s2b`) when index==4 routes base onto the single `<< sc` shifter!
             c.ix_idx = (ix == 3'd4) ? bs : ix;
             c.ix_en  = (ix != 3'd4) || has_bs;
@@ -116,8 +115,8 @@ function automatic z486_ea_ctl_t z486_predecode_ea_ctl(input z486_mar_t m);
             c.sc     = 2'd0;
             c.ix_idx = 3'd0;
             c.ix_en  = 1'b0;
-            c.bs_idx = m.rm;
-            c.bs_en  = !(m.mod == 2'd0 && m.rm == 3'd5);
+            c.bs_idx = rm;
+            c.bs_en  = !(mod == 2'd0 && rm == 3'd5);
         end
         z486_predecode_ea_ctl = c;
     end

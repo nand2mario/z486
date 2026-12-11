@@ -19,14 +19,10 @@ module z486_roms (
     output logic [79:0] disp_grp_uop,
     output logic [5:0]  disp_grp_attr,
 
-    // Dual-port 512 x 80b MSROM lookup (Port A: EX sequencer, Port B: D2 entry lookahead)
+    // Single-port 512 x 80b MSROM lookup (Port A: EX sequencer & D2 entry lookahead)
     input  logic        uc_ce_a,
     input  logic [8:0]  uc_addr_a,
-    output logic [79:0] uc_q_a,
-
-    input  logic        uc_ce_b,
-    input  logic [8:0]  uc_addr_b,
-    output logic [79:0] uc_q_b
+    output logic [79:0] uc_q_a
 );
 
 `ifdef Z486_USE_ALTERA_UCODE_ROM
@@ -76,15 +72,11 @@ module z486_roms (
     );
 
     altsyncram #(
-        .operation_mode("BIDIR_DUAL_PORT"),
+        .operation_mode("ROM"),
         .width_a(80),
         .widthad_a(9),
         .numwords_a(512),
-        .width_b(80),
-        .widthad_b(9),
-        .numwords_b(512),
         .outdata_reg_a("UNREGISTERED"),
-        .outdata_reg_b("UNREGISTERED"),
         .init_file("ucode.mif"),
         .intended_device_family("Cyclone V"),
         .ram_block_type("M10K")
@@ -92,18 +84,12 @@ module z486_roms (
         .clock0(clk),
         .clocken0(uc_ce_a),
         .address_a(uc_addr_a),
-        .data_a(80'd0),
-        .wren_a(1'b0),
         .q_a(uc_q_a),
-        .clock1(clk),
-        .clocken1(uc_ce_b),
-        .address_b(uc_addr_b),
-        .data_b(80'd0),
-        .wren_b(1'b0),
-        .q_b(uc_q_b),
-        .aclr0(1'b0), .aclr1(1'b0), .addressstall_a(1'b0), .addressstall_b(1'b0),
-        .byteena_a(1'b1), .byteena_b(1'b1), .clocken2(1'b1), .clocken3(1'b1),
-        .eccstatus(), .rden_a(1'b1), .rden_b(1'b1)
+        .aclr0(1'b0), .aclr1(1'b0), .address_b(1'b1), .addressstall_a(1'b0),
+        .addressstall_b(1'b0), .byteena_a(1'b1), .byteena_b(1'b1),
+        .clock1(1'b1), .clocken1(1'b1), .clocken2(1'b1), .clocken3(1'b1),
+        .data_a(80'd0), .data_b(1'b1), .eccstatus(), .q_b(),
+        .rden_a(1'b1), .rden_b(1'b1), .wren_a(1'b0), .wren_b(1'b0)
     );
 
     assign disp_op_uop  = op_q_raw[79:0];
@@ -119,7 +105,6 @@ module z486_roms (
     reg [88:0] op_q_r;
     reg [85:0] grp_q_r;
     reg [79:0] uc_qa_r;
-    reg [79:0] uc_qb_r;
 
     string rom_dir;
     initial begin
@@ -146,7 +131,6 @@ module z486_roms (
             grp_q_r <= mem_disp_grp[disp_grp_addr];
         end
         if (uc_ce_a) uc_qa_r <= mem_ucode[uc_addr_a];
-        if (uc_ce_b) uc_qb_r <= mem_ucode[uc_addr_b];
     end
 
     assign disp_op_uop   = op_q_r[79:0];
@@ -155,7 +139,6 @@ module z486_roms (
     assign disp_grp_uop  = grp_q_r[79:0];
     assign disp_grp_attr = grp_q_r[85:80];
     assign uc_q_a        = uc_qa_r;
-    assign uc_q_b        = uc_qb_r;
 `endif
 
 endmodule

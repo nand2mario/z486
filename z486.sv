@@ -108,8 +108,13 @@ module z486
     wire x87_off = (x87_off_lat_set ? x87_off_lat : x87_off_req) || x87_off_sim;
 
     reg [31:0] gpr [0:7];
+    reg [23:0] pwh0_r, pwh1_r;
+    reg [31:0] lw0_r,  lw1_r;
     reg [31:0] EIP;
     reg [31:0] EFLAGS;
+    reg        fres_v_r;
+    reg [1:0]  fres_sz_r;
+    reg [31:0] fres_r;
     reg [31:0] CR0, CR2, CR3;
     reg [31:0] DR03 [0:3];
     reg [31:0] DR6, DR7;
@@ -126,15 +131,43 @@ module z486
 
     assign triple_fault_reset = triple_fault_r;
 
+    // Architectural GPR view `gm[0..7]` (merges 1-cycle-delayed lw0_r / lw1_r in 1 single 5-LUT!)
+    logic [31:0] gm [0:7];
+    always_comb begin
+        for (int i = 0; i < 8; i++) begin
+            gm[i][7:0]   = pwh0_r[3*i+0] ? lw0_r[7:0]   : (pwh1_r[3*i+0] ? lw1_r[7:0]   : gpr[i][7:0]);
+            gm[i][15:8]  = pwh0_r[3*i+1] ? lw0_r[15:8]  : (pwh1_r[3*i+1] ? lw1_r[15:8]  : gpr[i][15:8]);
+            gm[i][31:16] = pwh0_r[3*i+2] ? lw0_r[31:16] : (pwh1_r[3*i+2] ? lw1_r[31:16] : gpr[i][31:16]);
+        end
+    end
+    // Direct 16-bit ECX zero/one checks off gm[1] (cuts 32b subtractor Add2 off OP_LOOP & jcc_ecx_zero!)
+    wire ecx16_z_w = (gm[1][15:0]  == 16'd0);
+    wire ecx16_1_w = (gm[1][15:0]  == 16'd1);
+    wire ecxhi_z_w = (gm[1][31:16] == 16'd0);
+
+    // Lazy 1-cycle-late ZF/SF/PF materialized directly off pure FFs `fres_r` / `fres_sz_r` (2 LUT levels!)
+    wire zf_lazy_w = (fres_sz_r == 2'd0) ? (fres_r[7:0]  == 8'd0)  :
+                     (fres_sz_r == 2'd1) ? (fres_r[15:0] == 16'd0) :
+                                           (fres_r       == 32'd0);
+    wire sf_lazy_w = (fres_sz_r == 2'd0) ? fres_r[7]  :
+                     (fres_sz_r == 2'd1) ? fres_r[15] : fres_r[31];
+    wire pf_lazy_w = ~(^fres_r[7:0]);
+    wire [31:0] eflags_arch = fres_v_r
+                            ? ((EFLAGS & ~32'h0000_00C4) |
+                               (zf_lazy_w ? 32'h0000_0040 : 32'd0) |
+                               (sf_lazy_w ? 32'h0000_0080 : 32'd0) |
+                               (pf_lazy_w ? 32'h0000_0004 : 32'd0))
+                            : EFLAGS;
+
     // Public named aliases for testbenches / cosim / hw_dbg
-    wire [31:0] EAX = gpr[0];
-    wire [31:0] ECX = gpr[1];
-    wire [31:0] EDX = gpr[2];
-    wire [31:0] EBX = gpr[3];
-    wire [31:0] ESP = gpr[4];
-    wire [31:0] EBP = gpr[5];
-    wire [31:0] ESI = gpr[6];
-    wire [31:0] EDI = gpr[7];
+    wire [31:0] EAX = gm[0];
+    wire [31:0] ECX = gm[1];
+    wire [31:0] EDX = gm[2];
+    wire [31:0] EBX = gm[3];
+    wire [31:0] ESP = gm[4];
+    wire [31:0] EBP = gm[5];
+    wire [31:0] ESI = gm[6];
+    wire [31:0] EDI = gm[7];
 
     wire [15:0] ES   = segs[ZSEG_ES].sel;
     wire [15:0] CS   = segs[ZSEG_CS].sel;
@@ -155,14 +188,13 @@ module z486
     assign dbg_vm      = vm;
 
     wire [31:0] cs_limit = z486_seg_byte_limit(segs[ZSEG_CS]);
-    wire [31:0] eflags_fwd = EFLAGS;
+    wire [31:0] eflags_fwd = eflags_arch;
 
     // Microarchitectural scratch & explicit rollback shadow registers
     reg [31:0] t [0:5];
     reg [31:0] tmpa;
     reg [15:0] tmp_sel;
     reg [31:0] desc_lo, desc_hi, desc_lin_addr;
-    reg [15:0] fault_err_r;
     reg        prot_alt, prot_alt2;
     reg        inhibit_irq, inhibit_tf;
     reg        nmi_prev, nmi_latched, nmi_blocked;
@@ -195,64 +227,186 @@ module z486
     } ex_state_t;
 
     (* maxfan = 32 *) ex_state_t ex_state;
-    z486_mar_t    ex_mar;
-    z486_ea_ctl_t ex_ea_ctl;
-    z486_uop_t    ex_uop;
-    reg [6:0]   ex_bits_base_r;
-    reg [1:0]   ex_sz_r, ex_wb_sz_r;
-    reg [1:0]   ex_sa_sz_r;
-    reg         ex_sa_gpr_r, ex_sa_hi8_r;
+    // Shared predecoded micro-op bundle passed identically across AG (`cand_dec`), Stage M (`m_r.dec`), and Stage E (`ex_dec_r`)
+    typedef struct packed {
+        logic [1:0]  sz, wb_sz, sa_sz;
+        logic        sa_gpr, sa_mem, sa_meip, sa_hi8;
+        logic [2:0]  sa_sidx, sa_sel, sa_sub;
+        logic        sb_hi8;
+        logic [2:0]  sb_idx, sb_sub;
+        logic [1:0]  sb_sel;
+        logic [3:0]  bytes;
+        logic        is_x87_prep_st;
+        logic        x87_is_cmd_reg, x87_is_pop, x87_is_fnstsw, x87_is_m32;
+        logic [7:0]  wb_non_ptr_mask, ld32_fwd_mask;
+        logic        is_lea, is_latch_wb, is_fast_shift, is_eu2_op, is_pm_op, is_multi_ex;
+        logic        has_sec_wr, is_br_op, seg_or_sys_op;
+        logic        fsh_use_cl, fsh_right, fsh_rot, fsh_shxd, fsh_sar, fsh_rc1;
+        logic [4:0]  fsh_imm_cnt;
+        logic [2:0]  fsh_hi_sel, fsh_lo_sel;
+        logic [5:0]  eff_op;
+        logic        alu_is_sub, alu_use_cf, is_cmpxchg;
+        logic        seg_lin;
+        logic [2:0]  eff_seg;
+        logic        is_load_mem, is_pure_load, dst_hi8;
+        logic [2:0]  load_fmt;
+        logic        adv_esi, adv_edi, modifies_esp;
+        logic [31:0] rel_tgt;
+        logic        rel_fault, rel_pred_eq;
+    } z486_uop_dec_t;
+
+    function automatic z486_uop_dec_t z486_uop_dec_rst_fn();
+        z486_uop_dec_t d;
+        begin
+            d        = '0;
+            d.sz     = 2'd2;
+            d.wb_sz  = 2'd2;
+            d.sa_sz  = 2'd2;
+            d.sa_sel = 3'd2;
+            d.sb_sel = 2'd1;
+            d.bytes  = 4'd4;
+            d.eff_op = OP_NOP;
+            z486_uop_dec_rst_fn = d;
+        end
+    endfunction
+
+    function automatic logic [23:0] calc_pwh0_fn(
+        input z486_uop_t  u,
+        input logic       dst_gpr,
+        input logic [2:0] dst_idx,
+        input logic       dst_hi8,
+        input logic [1:0] wb_sz
+    );
+        logic [23:0] pwh0;
+        logic [2:0]  lane_m;
+        begin
+            pwh0 = 24'd0;
+            if ((u.dst != REG_NONE) && (u.mem_op != MEM_RMW) && dst_gpr) begin
+                lane_m = dst_hi8 ? 3'b010 : ((wb_sz == 2'd0) ? 3'b001 : ((wb_sz == 2'd1) ? 3'b011 : 3'b111));
+                for (int j = 0; j < 8; j++) begin
+                    if (dst_idx == j[2:0]) pwh0[3*j +: 3] = lane_m;
+                end
+            end
+            calc_pwh0_fn = pwh0;
+        end
+    endfunction
+
+    z486_mar_t      ex_mar;
+    z486_ea_ctl_t   ex_ea_ctl;
+    z486_uop_t      ex_uop;
+    z486_uop_dec_t  ex_dec_r;
     (* maxfan = 16 *) reg [2:0] ex_sa_idx_r;
-    reg [2:0]   ex_sa_sidx_r, ex_sa_sel_r, ex_sa_sub_r;
-    reg         ex_sb_gpr_r, ex_sb_hi8_r;
-    reg [2:0]   ex_sb_idx_r, ex_sb_sub_r;
-    reg [1:0]   ex_sb_sel_r;
-    reg [3:0]   ex_bytes_r;
+    reg [31:0]  ex_next_eip_raw_r;
+    reg [26:0]  ex_cs_meip_blk_r;
+    reg         cs_limit_max_r, cs_limit_ge64k_r;
     reg [3:0]   ex_vipt_bytes_r;
-    reg         ex_is_x87_prep_st_r;
-    reg [7:0]   ex_wb_non_ptr_mask_r;
-    reg         ex_is_latch_wb_r;
-    reg         ex_is_fast_shift_r, ex_is_eu2_op_r, ex_is_pm_op_r, ex_is_multi_ex_r;
-    reg         ex_has_sec_wr_r, ex_is_br_op_r, ex_seg_or_sys_op_r;
-    reg         ex_fsh_use_cl_r, ex_fsh_right_r, ex_fsh_rot_r, ex_fsh_shxd_r, ex_fsh_sar_r;
-    reg [4:0]   ex_fsh_imm_cnt_r;
-    reg [1:0]   ex_fsh_hi_sel_r, ex_fsh_lo_sel_r;
-    reg [7:0]   ex_fsh_gmask_r, ex_pri_wb_gmask_r;
-    reg [5:0]   ex_eff_op_r;
-    reg         ex_alu_is_sub_r, ex_alu_use_cf_r, ex_is_cmpxchg_r;
+    reg [23:0]  ex_dst_pwh0_r;
     reg         ex_in_msrom;
     reg         ex_first_uop;
     reg [10:0]  cur_uip, call_uip;
     reg         ex_pred_taken;
     reg [1:0]   ex_pred_ctr;
+    reg [11:0]  ex_pred_pht_idx;
     reg [31:0]  ex_pred_tgt;
+    reg [1:0]   ex_rsb_sp;
+    reg [2:0]   ex_rsb_cnt;
     reg         ex_vipt_launched;
     reg         ex_vipt_match_r;
     (* maxfan = 32 *) reg use_ms_cand_r;
     reg [31:0]  ex_mem_off_r;
     reg [31:0]  ex_mem_lin_r;
-    reg [2:0]   ex_eff_seg_r;
     (* maxfan = 16 *) reg [2:0] ex_vipt_seg_r;
     reg [13:0]  ex_vipt_ssel_hi_r;
     reg [15:0]  ex_vipt_sflags_r;
     reg [19:0]  ex_vipt_slim_raw_r;
-    reg [32:0]  ex_vipt_end_off_r;
-    reg         ex_is_load_mem_r;
-    reg         ex_is_pure_load_r;
-    reg [7:0]   ex_pure_load_gmask_r;
-    reg         ex_dst_hi8_r;
-    reg [2:0]   ex_load_fmt_r;
-    reg         ex_seg_lin_r;
-    reg         ex_adv_esi_r, ex_adv_edi_r;
+    (* preserve *) reg signed [5:0] ex_sp_delta_r;
+
+    // Zero-cost combinational aliases preserving EX datapath & waveform signal names
+    wire [1:0]  ex_sz_r = ex_dec_r.sz, ex_wb_sz_r = ex_dec_r.wb_sz, ex_sa_sz_r = ex_dec_r.sa_sz, ex_sb_sel_r = ex_dec_r.sb_sel;
+    wire        ex_sa_gpr_r = ex_dec_r.sa_gpr, ex_sa_hi8_r = ex_dec_r.sa_hi8, ex_sa_mem_r = ex_dec_r.sa_mem, ex_sa_meip_r = ex_dec_r.sa_meip;
+    wire [2:0]  ex_sa_sidx_r = ex_dec_r.sa_sidx, ex_sa_sel_r = ex_dec_r.sa_sel, ex_sa_sub_r = ex_dec_r.sa_sub;
+    wire        ex_sb_hi8_r = ex_dec_r.sb_hi8;
+    wire [2:0]  ex_sb_idx_r = ex_dec_r.sb_idx, ex_sb_sub_r = ex_dec_r.sb_sub, ex_eff_seg_r = ex_dec_r.eff_seg, ex_load_fmt_r = ex_dec_r.load_fmt;
+    wire [3:0]  ex_bytes_r = ex_dec_r.bytes;
+    wire        ex_is_x87_prep_st_r = ex_dec_r.is_x87_prep_st, ex_x87_is_cmd_reg_r = ex_dec_r.x87_is_cmd_reg;
+    wire        ex_x87_is_pop_r = ex_dec_r.x87_is_pop, ex_x87_is_fnstsw_r = ex_dec_r.x87_is_fnstsw, ex_x87_is_m32_r = ex_dec_r.x87_is_m32;
+    wire [7:0]  ex_wb_non_ptr_mask_r = ex_dec_r.wb_non_ptr_mask, ex_ld32_fwd_mask_r = ex_dec_r.ld32_fwd_mask;
+    wire        ex_is_latch_wb_r = ex_dec_r.is_latch_wb, ex_is_fast_shift_r = ex_dec_r.is_fast_shift;
+    wire        ex_is_eu2_op_r = ex_dec_r.is_eu2_op, ex_is_pm_op_r = ex_dec_r.is_pm_op, ex_is_multi_ex_r = ex_dec_r.is_multi_ex;
+    wire        ex_has_sec_wr_r = ex_dec_r.has_sec_wr, ex_is_br_op_r = ex_dec_r.is_br_op, ex_seg_or_sys_op_r = ex_dec_r.seg_or_sys_op;
+    wire        ex_fsh_use_cl_r = ex_dec_r.fsh_use_cl, ex_fsh_right_r = ex_dec_r.fsh_right, ex_fsh_rot_r = ex_dec_r.fsh_rot;
+    wire        ex_fsh_shxd_r = ex_dec_r.fsh_shxd, ex_fsh_sar_r = ex_dec_r.fsh_sar, ex_fsh_rc1_r = ex_dec_r.fsh_rc1;
+    wire [4:0]  ex_fsh_imm_cnt_r = ex_dec_r.fsh_imm_cnt;
+    wire [2:0]  ex_fsh_hi_sel_r = ex_dec_r.fsh_hi_sel, ex_fsh_lo_sel_r = ex_dec_r.fsh_lo_sel;
+    wire [5:0]  ex_eff_op_r = ex_dec_r.eff_op;
+    wire        ex_alu_is_sub_r = ex_dec_r.alu_is_sub, ex_alu_use_cf_r = ex_dec_r.alu_use_cf, ex_is_cmpxchg_r = ex_dec_r.is_cmpxchg;
+    wire        ex_is_load_mem_r = ex_dec_r.is_load_mem, ex_is_pure_load_r = ex_dec_r.is_pure_load, ex_is_lea_r = ex_dec_r.is_lea;
+    wire        ex_dst_hi8_r = ex_dec_r.dst_hi8, ex_seg_lin_r = ex_dec_r.seg_lin;
+    wire        ex_adv_esi_r = ex_dec_r.adv_esi, ex_adv_edi_r = ex_dec_r.adv_edi;
+    wire [31:0] ex_rel_tgt_r = ex_dec_r.rel_tgt;
+    wire        ex_rel_fault_r = ex_dec_r.rel_fault, ex_rel_pred_eq_r = ex_dec_r.rel_pred_eq;
+
     reg [31:0]  mem_val_r;
     reg [31:0]  pri_res_r, pri_store_r;
+    reg         ex_sec_from_mem_r;
     reg         pri_sup_wb_r;
-    reg         pri_br_res_r, pri_br_taken_r;
+    reg         pri_br_res_r, pri_br_taken_r, pri_br_tgt_eq_r;
     reg [31:0]  pri_br_tgt_r;
     reg         pri_fault_r, pri_fherr_r;
     reg [7:0]   pri_fvec_r;
     reg         bp_chk_done_r;
     reg [31:0]  bp_chk_lin_r;
+
+    // Dedicated Stage M (`AG -> M -> E -> W`) pipeline registers & pre-translated E registers
+    typedef struct packed {
+        z486_mar_t         mar;
+        z486_uop_t         uop;
+        z486_uop_dec_t     dec;
+        logic [31:0]       macro_eip;
+        logic              inhibit_irq;
+        logic              pred_taken;
+        logic [1:0]        pred_ctr;
+        logic [11:0]       pred_pht_idx;
+        logic [31:0]       pred_tgt;
+        logic [1:0]        rsb_sp;
+        logic [2:0]        rsb_cnt;
+        logic [2:0]        sa_idx, dst_idx;
+        logic              dst_gpr;
+        logic [3:0]        vipt_bytes;
+        logic [7:0]        ea_fwd_mask;
+        logic signed [5:0] sp_delta, e_sp_delta;
+        logic [13:0]       vipt_ssel_hi;
+        logic [15:0]       vipt_sflags;
+        logic [19:0]       vipt_slim_raw;
+        logic [31:0]       mem_off, mem_lin;
+        logic [31:0]       next_eip_raw;
+        logic [26:0]       cs_meip_blk;
+    } z486_m_pipe_t;
+
+    (* maxfan = 32 *) reg m_valid_r;
+    (* maxfan = 32 *) reg m_first_cyc_r;
+    reg           m_vipt_match_r;
+    z486_m_pipe_t m_r;
+    reg           m_lat_valid_r, m_lat_ld_ok_r;
+    reg           m_lat_st_tlb_ok_r, m_lat_st_vga_ok_r, m_lat_rd_tlb_ok_r, m_lat_probe_w_ok_r, m_lat_is_vga_r;
+    reg           m_lat_seg_fault_r, m_lat_seg_herr_r;
+    reg [7:0]     m_lat_seg_vec_r;
+    reg [15:0]    m_lat_seg_err_r;
+    reg [31:0]    m_lat_phys_r, m_lat_rdata_r;
+
+    reg           e_from_m_r, e_leg_probed_r, e_ld_ok_r;
+    reg           e_st_tlb_ok_r, e_st_vga_ok_r, e_rd_tlb_ok_r, e_probe_w_ok_r, e_is_vga_r;
+    reg           e_seg_fault_r, e_seg_herr_r;
+    reg [7:0]     e_seg_vec_r;
+    reg [15:0]    e_seg_err_r;
+    reg [31:0]    e_phys_r;
+    reg           rep_es_valid_r, rep_es_is_vga_r, rep_es_c12_r;
+    reg [19:0]    rep_es_off_hi_r, rep_es_lin_hi_r, rep_es_pfn_r;
+    reg           rep_ds_valid_r, rep_pipe_r;
+    reg [19:0]    rep_ds_off_hi_r, rep_ds_lin_hi_r, rep_ds_pfn_r;
+    reg [12:0]    rep_ds_next_lin_lo_r, rep_ds_next_off_lo_r;
+    reg           ss_wr_valid_r, ss_wr_is_vga_r, ss_wr_c12_r;
+    reg [19:0]    ss_wr_off_hi_r, ss_wr_pfn_r;
 
     // BCD AAM 8-step restoring divider registers
     reg [3:0]  aam_cnt;
@@ -278,7 +432,9 @@ module z486
         .clk           (clk),
         .reset_n       (reset_n),
         .speed_sel     (cpu_speed_sel),
-        .active_cycle  (ex_state != EX_IDLE && !halted),
+        // Do not include m_valid_r: when throttle_hold stalls M->EX, m_valid_r stays high,
+        // which would keep active_cycle asserted forever and prevent debt repayment (#84).
+        .active_cycle  ((ex_state != EX_IDLE) && !halted),
         .hold          (throttle_hold),
         .release_cycle (),
         .full_speed    ()
@@ -290,17 +446,21 @@ module z486
     logic         ex_flush_valid;
     logic [31:0]  ex_flush_eip;
     logic         ex_flush_wait_drain;
+    logic         ex_flush_rsb_keep;
+    logic [1:0]   ex_flush_rsb_sp;
+    logic [2:0]   ex_flush_rsb_cnt;
 
     logic         ex_br_valid;
     logic [31:0]  ex_br_eip;
     logic         ex_br_taken;
     logic         ex_br_is_ind;
+    logic         ex_br_is_cond;
     logic [31:0]  ex_br_tgt;
     logic [1:0]   ex_br_old_ctr;
+    logic [11:0]  ex_br_pht_idx;
 
     logic         smc_wr_valid;
     logic [31:0]  smc_wr_lin;
-    logic [3:0]   smc_wr_bytes;
     wire          smc_hit;
     wire          smc_chain_guard;
     logic         ex_store_page_valid_w;
@@ -309,13 +469,15 @@ module z486
     wire  [5:0]   ibuf_count;
     wire  [31:0]  d1_eip_w;
     wire  [7:0]   ibuf_bytes [0:11];
-    wire          ibuf_b0_is_pfx, ibuf_b1_is_pfx;
+    wire          ibuf_b0_is_pfx, ibuf_b1_is_pfx, ibuf_b0_is_0f, ibuf_b0_is_66, ibuf_b0_is_67;
     wire          ibuf_fault_valid;
     wire  [1:0]   ibuf_fault_kind;
     wire  [31:0]  ibuf_pf_lin;
     wire  [2:0]   ibuf_pf_code;
     wire          btb_hit_w, btb_take_w, btb_ind_v_w, rsb_v_w;
-    wire  [1:0]   btb_ctr_w;
+    wire  [1:0]   btb_ctr_w, rsb_sp_w;
+    wire  [11:0]  btb_pht_idx_w;
+    wire  [2:0]   rsb_cnt_w;
     wire  [31:0]  btb_ind_tgt_w, rsb_tgt_w;
 
     wire          d1_consume_valid;
@@ -323,6 +485,12 @@ module z486
     wire          d1_redirect_valid;
     wire  [31:0]  d1_redirect_eip;
     wire  [3:0]   d1_redirect_lane4;
+    wire          d1_cond_br_valid;
+    wire          d1_cond_br_taken;
+    wire          d1_back_ok;
+    wire  [4:0]   d1_back_dist5;
+    wire          d1_fwd_ok;
+    wire  [4:0]   d1_fwd_dist5;
     wire          d1_rsb_push, d1_rsb_pop;
     wire  [31:0]  d1_rsb_push_eip;
 
@@ -333,20 +501,26 @@ module z486
     wire  [5:0]   disp_op_attr, disp_grp_attr;
     wire  [2:0]   disp_op_rep;
 
-    logic         uc_ce_a, uc_ce_b;
-    logic [8:0]   uc_addr_a, uc_addr_b;
-    wire  [79:0]  uc_q_a, uc_q_b;
+    logic         uc_ce_a;
+    logic [8:0]   uc_addr_a;
+    wire  [79:0]  uc_q_a;
 
     wire          d2_valid;
     z486_mar_t   d2_mar;
     z486_ea_ctl_t d2_ea_ctl_in;
+    wire  [2:0]   d2_fast_amode_in;
+    wire          d2_fast_is_push_in;
+    wire          d2_fast_is_leave_in;
     wire  [31:0]  d2_macro_eip;
     wire  [1:0]   d2_fetch_fkind;
     wire  [31:0]  d2_fetch_pflin;
     wire  [2:0]   d2_fetch_pfcode;
     wire          d2_pred_taken;
     wire  [1:0]   d2_pred_ctr;
+    wire  [11:0]  d2_pred_pht_idx;
     wire  [31:0]  d2_pred_tgt;
+    wire  [1:0]   d2_rsb_sp;
+    wire  [2:0]   d2_rsb_cnt;
     logic         d2_ready;
 
     wire          pf_ic_req, pf_ic_accepted, pf_ic_done, pf_ic_pfault;
@@ -389,29 +563,38 @@ module z486
         .reset_n             (reset_n),
         .cs_base             (segs[ZSEG_CS].base),
         .cs_limit            (cs_limit),
-        .ic_inv_all          (tlb_flush_all || tlb_invlpg_valid),
         .pf_hold             (halted || pm_busy || ex_need_cs_flush_r),
         .ex_flush_valid      (ex_flush_valid),
         .ex_flush_eip        (ex_flush_eip),
         .ex_flush_wait_drain (ex_flush_wait_drain),
+        .ex_flush_rsb_keep   (ex_flush_rsb_keep),
+        .ex_flush_rsb_sp     (ex_flush_rsb_sp),
+        .ex_flush_rsb_cnt    (ex_flush_rsb_cnt),
         .stores_drained      (dcache_stores_drained),
         .ex_br_valid         (ex_br_valid),
         .ex_br_eip           (ex_br_eip),
         .ex_br_taken         (ex_br_taken),
         .ex_br_is_ind        (ex_br_is_ind),
+        .ex_br_is_cond       (ex_br_is_cond),
         .ex_br_tgt           (ex_br_tgt),
         .ex_br_old_ctr       (ex_br_old_ctr),
+        .ex_br_pht_idx       (ex_br_pht_idx),
         .d1_consume_valid    (d1_consume_valid),
         .d1_consume_len      (d1_consume_len),
         .d1_redirect_valid   (d1_redirect_valid),
         .d1_redirect_eip     (d1_redirect_eip),
         .d1_redirect_lane4   (d1_redirect_lane4),
+        .d1_back_ok          (d1_back_ok),
+        .d1_back_dist5       (d1_back_dist5),
+        .d1_fwd_ok           (d1_fwd_ok),
+        .d1_fwd_dist5        (d1_fwd_dist5),
+        .d1_cond_br_valid    (d1_cond_br_valid),
+        .d1_cond_br_taken    (d1_cond_br_taken),
         .d1_rsb_push         (d1_rsb_push),
         .d1_rsb_push_eip     (d1_rsb_push_eip),
         .d1_rsb_pop          (d1_rsb_pop),
         .smc_wr_valid        (smc_wr_valid),
         .smc_wr_lin          (smc_wr_lin),
-        .smc_wr_bytes        (smc_wr_bytes),
         .smc_hit_out         (smc_hit),
         .ex_store_blk_valid  (ex_store_page_valid_w),
         .ex_store_blk_in     (ex_mem_lin_r[31:6]),
@@ -421,6 +604,9 @@ module z486
         .ibuf_bytes          (ibuf_bytes),
         .ibuf_b0_is_pfx      (ibuf_b0_is_pfx),
         .ibuf_b1_is_pfx      (ibuf_b1_is_pfx),
+        .ibuf_b0_is_0f       (ibuf_b0_is_0f),
+        .ibuf_b0_is_66       (ibuf_b0_is_66),
+        .ibuf_b0_is_67       (ibuf_b0_is_67),
         .ibuf_fault_valid    (ibuf_fault_valid),
         .ibuf_fault_kind     (ibuf_fault_kind),
         .ibuf_pf_lin         (ibuf_pf_lin),
@@ -428,10 +614,13 @@ module z486
         .btb_hit_out         (btb_hit_w),
         .btb_take_out        (btb_take_w),
         .btb_ctr_out         (btb_ctr_w),
+        .btb_pht_idx_out     (btb_pht_idx_w),
         .btb_ind_valid_out   (btb_ind_v_w),
         .btb_ind_tgt_out     (btb_ind_tgt_w),
         .rsb_valid_out       (rsb_v_w),
         .rsb_tgt_out         (rsb_tgt_w),
+        .rsb_sp_out          (rsb_sp_w),
+        .rsb_cnt_out         (rsb_cnt_w),
         .pf_ic_req           (pf_ic_req),
         .pf_ic_lin           (pf_ic_lin),
         .pf_ic_accepted      (pf_ic_accepted),
@@ -451,7 +640,6 @@ module z486
         .vm                (vm),
         .cs_db             (segs[ZSEG_CS].flags[7]),
         .cs_base_lo4       (segs[ZSEG_CS].base[3:0]),
-        .cs_limit          (cs_limit),
         .flush             (ex_flush_valid),
         .d2_ready          (d2_ready),
         .halt_fetch        (halted),
@@ -460,6 +648,9 @@ module z486
         .ibuf_bytes        (ibuf_bytes),
         .ibuf_b0_is_pfx    (ibuf_b0_is_pfx),
         .ibuf_b1_is_pfx    (ibuf_b1_is_pfx),
+        .ibuf_b0_is_0f     (ibuf_b0_is_0f),
+        .ibuf_b0_is_66     (ibuf_b0_is_66),
+        .ibuf_b0_is_67     (ibuf_b0_is_67),
         .ibuf_fault_valid  (ibuf_fault_valid),
         .ibuf_fault_kind   (ibuf_fault_kind),
         .ibuf_pf_lin       (ibuf_pf_lin),
@@ -467,15 +658,24 @@ module z486
         .btb_hit_in        (btb_hit_w),
         .btb_take_in       (btb_take_w),
         .btb_ctr_in        (btb_ctr_w),
+        .btb_pht_idx_in    (btb_pht_idx_w),
         .btb_ind_valid_in  (btb_ind_v_w),
         .btb_ind_tgt_in    (btb_ind_tgt_w),
         .rsb_valid_in      (rsb_v_w),
         .rsb_tgt_in        (rsb_tgt_w),
+        .rsb_sp_in         (rsb_sp_w),
+        .rsb_cnt_in        (rsb_cnt_w),
         .d1_consume_valid  (d1_consume_valid),
         .d1_consume_len    (d1_consume_len),
         .d1_redirect_valid (d1_redirect_valid),
         .d1_redirect_eip   (d1_redirect_eip),
         .d1_redirect_lane4 (d1_redirect_lane4),
+        .d1_back_ok        (d1_back_ok),
+        .d1_back_dist5     (d1_back_dist5),
+        .d1_fwd_ok         (d1_fwd_ok),
+        .d1_fwd_dist5      (d1_fwd_dist5),
+        .d1_cond_br_valid  (d1_cond_br_valid),
+        .d1_cond_br_taken  (d1_cond_br_taken),
         .d1_rsb_push       (d1_rsb_push),
         .d1_rsb_push_eip   (d1_rsb_push_eip),
         .d1_rsb_pop        (d1_rsb_pop),
@@ -485,13 +685,19 @@ module z486
         .d2_valid          (d2_valid),
         .d2_mar            (d2_mar),
         .d2_ea_ctl         (d2_ea_ctl_in),
+        .d2_fast_amode     (d2_fast_amode_in),
+        .d2_fast_is_push   (d2_fast_is_push_in),
+        .d2_fast_is_leave  (d2_fast_is_leave_in),
         .d2_macro_eip      (d2_macro_eip),
         .d2_fetch_fkind    (d2_fetch_fkind),
         .d2_fetch_pflin    (d2_fetch_pflin),
         .d2_fetch_pfcode   (d2_fetch_pfcode),
         .d2_pred_taken     (d2_pred_taken),
         .d2_pred_ctr       (d2_pred_ctr),
-        .d2_pred_tgt       (d2_pred_tgt)
+        .d2_pred_pht_idx   (d2_pred_pht_idx),
+        .d2_pred_tgt       (d2_pred_tgt),
+        .d2_rsb_sp         (d2_rsb_sp),
+        .d2_rsb_cnt        (d2_rsb_cnt)
     );
 
     z486_roms roms_inst (
@@ -506,10 +712,7 @@ module z486
         .disp_grp_attr (disp_grp_attr),
         .uc_ce_a       (uc_ce_a),
         .uc_addr_a     (uc_addr_a),
-        .uc_q_a        (uc_q_a),
-        .uc_ce_b       (uc_ce_b),
-        .uc_addr_b     (uc_addr_b),
-        .uc_q_b        (uc_q_b)
+        .uc_q_a        (uc_q_a)
     );
 
     // =========================================================================
@@ -606,14 +809,22 @@ module z486
     logic [31:0]       d2_vipt_lin;
     wire               d2_vipt_ready;
 
-    logic              ex_vipt_load_req, ex_vipt_store_req, ex_vipt_is_rmw, ex_vipt_rd_miss_ok, ex_vipt_is_wr, ex_vipt_sup, ex_vipt_seg_lin;
+    logic              vipt_owner_is_m, vipt_active_w, vipt_match_in_w;
+    logic              ex_vipt_load_req, ex_vipt_is_wr, ex_vipt_sup, ex_vipt_seg_lin;
     logic [2:0]        ex_vipt_seg;
-    logic [31:0]       ex_vipt_off, ex_vipt_lin_w, ex_vipt_wdata;
+    logic [13:0]       vipt_ssel_hi_in_w;
+    logic [15:0]       vipt_sflags_in_w;
+    logic [19:0]       vipt_slim_raw_in_w;
+    logic [32:0]       vipt_end_off_in_w;
+    logic [31:0]       ex_vipt_off, ex_vipt_lin_w;
     logic [3:0]        ex_vipt_bytes;
     wire               ex_vipt_hit, vipt_probe_match_w, vipt_probe_w_ok_w, ex_vipt_seg_fault, ex_vipt_seg_herr;
-    wire  [31:0]       ex_vipt_rdata;
+    wire               vipt_rd_tlb_ok_w, vipt_wr_tlb_ok_w, vipt_is_vga_w, vipt_single_dw_w;
+    wire  [31:0]       vipt_phys_w, ex_vipt_rdata;
     wire  [7:0]        ex_vipt_seg_vec;
     wire  [15:0]       ex_vipt_seg_err;
+    logic              e_pre_st_req_w, e_pre_rd_miss_req_w;
+    wire               e_pre_st_hit_w;
 
     logic              mmu_auth_req;
     z486_auth_kind_t  mmu_auth_kind;
@@ -651,36 +862,49 @@ module z486
         .tlb_invlpg_valid                  (tlb_invlpg_valid),
         .tlb_invlpg_lin                    (tlb_invlpg_lin),
         .d2_vipt_preread                   (d2_vipt_preread),
-        .d2_vipt_lin                       (d2_vipt_lin),
+        .d2_vipt_lin_in                    (d2_vipt_lin),
         .d2_vipt_ready                     (d2_vipt_ready),
-        .ex_vipt_active                    ((ex_state == EX_RUN) || (ex_state == EX_EXEC_CORE) ||
-                                            (ex_state == EX_PRI_WR) || (ex_state == EX_SEC_WR)),
+        .ex_vipt_active                    (vipt_active_w),
         .ex_vipt_load_req                  (ex_vipt_load_req),
-        .ex_vipt_store_req                 (ex_vipt_store_req),
-        .ex_vipt_is_rmw                    (ex_vipt_is_rmw),
-        .ex_vipt_rd_miss_ok                (ex_vipt_rd_miss_ok),
-        .ex_vipt_match_in                  (ex_vipt_match_r),
+        .ex_vipt_match_in                  (vipt_match_in_w),
         .ex_vipt_is_write                  (ex_vipt_is_wr),
         .ex_vipt_supervisor                (ex_vipt_sup),
         .ex_vipt_seg_linear                (ex_vipt_seg_lin),
         .ex_vipt_seg                       (ex_vipt_seg),
-        .ex_vipt_ssel_hi_in                (ex_vipt_ssel_hi_r),
-        .ex_vipt_sflags_in                 (ex_vipt_sflags_r),
-        .ex_vipt_slim_raw_in               (ex_vipt_slim_raw_r),
-        .ex_vipt_end_off_in                (ex_vipt_end_off_r),
+        .ex_vipt_ssel_hi_in                (vipt_ssel_hi_in_w),
+        .ex_vipt_sflags_in                 (vipt_sflags_in_w),
+        .ex_vipt_slim_raw_in               (vipt_slim_raw_in_w),
+        .ex_vipt_end_off_in                (vipt_end_off_in_w),
         .ex_vipt_off                       (ex_vipt_off),
         .ex_vipt_lin_in                    (ex_vipt_lin_w),
-        .ex_load_lin_in                    (ex_mem_lin_r),
         .ex_vipt_bytes                     (ex_vipt_bytes),
-        .ex_vipt_wdata                     (ex_vipt_wdata),
+        .rep_vipt_pfn_valid                (!vipt_owner_is_m && rep_pipe_r && rep_ds_valid_r),
+        .rep_vipt_pfn                      (rep_ds_pfn_r),
         .ex_vipt_hit                       (ex_vipt_hit),
         .vipt_probe_match_out              (vipt_probe_match_w),
         .vipt_probe_w_ok_out               (vipt_probe_w_ok_w),
+        .vipt_rd_tlb_ok_out                (vipt_rd_tlb_ok_w),
+        .vipt_wr_tlb_ok_out                (vipt_wr_tlb_ok_w),
+        .vipt_phys_out                     (vipt_phys_w),
+        .vipt_is_vga_out                   (vipt_is_vga_w),
+        .vipt_single_dw_out                (vipt_single_dw_w),
         .ex_vipt_rdata                     (ex_vipt_rdata),
         .ex_vipt_seg_fault                 (ex_vipt_seg_fault),
         .ex_vipt_seg_vec                   (ex_vipt_seg_vec),
         .ex_vipt_seg_has_err               (ex_vipt_seg_herr),
         .ex_vipt_seg_err                   (ex_vipt_seg_err),
+        .e_pre_st_req                      (e_pre_st_req_w),
+        .e_pre_rd_miss_req                 (e_pre_rd_miss_req_w),
+        .e_pre_st_tlb_ok                   (e_st_tlb_ok_r),
+        .e_pre_st_vga_ok                   (e_st_vga_ok_r),
+        .e_pre_rd_tlb_ok                   (e_rd_tlb_ok_r),
+        .e_pre_is_vga                      (e_is_vga_r),
+        .e_pre_lin                         (cur_mem_lin),
+        .e_pre_phys                        (e_phys_r),
+        .e_pre_bytes                       (ex_vipt_bytes_r),
+        .e_pre_wdata                       (((ex_state == EX_SEC_WR) && ex_sec_from_mem_r) ? mem_val_r :
+                                            (((ex_state == EX_PRI_WR) || (ex_state == EX_SEC_WR)) ? pri_store_r : fast_non_alu_wdata_c)),
+        .e_pre_st_hit                      (e_pre_st_hit_w),
         .auth_req                          (mmu_auth_req),
         .auth_kind                         (mmu_auth_kind),
         .auth_supervisor                   (mmu_auth_sup),
@@ -725,7 +949,6 @@ module z486
         .fast_store_phys_addr_raw          (fast_store_phys_addr_raw),
         .fast_store_be                     (fast_store_be),
         .fast_store_wdata                  (fast_store_wdata),
-        .fast_store_accepted               (fast_store_accepted),
         .dcache_wr_ready                   (dcache_wr_ready),
         .dcache_vipt_probe_valid           (dcache_vipt_probe_valid),
         .dcache_vipt_probe_offset          (dcache_vipt_probe_offset),
@@ -763,7 +986,7 @@ module z486
         .src_a     (eu2_src_a),
         .src_b     (eu2_src_b),
         .t1_in     (eu2_t1_in),
-        .eflags_in (EFLAGS),
+        .eflags_in (eflags_arch),
         .busy      (eu2_busy),
         .done      (eu2_done),
         .div_fault (eu2_div_fault),
@@ -782,6 +1005,8 @@ module z486
     logic [2:0]  x87_eff_seg;
     logic        x87_fast_reg_fire, x87_fast_reg_is_pop, x87_fast_m32_fire;
     wire         x87_fast_reg_ready, x87_fast_pop_ready, x87_fast_m32_ready;
+    wire         x87_fast_fnstsw_ready;
+    wire  [15:0] x87_fast_status_word;
     wire         x87_busy, x87_done, x87_fault, x87_irq_abort, x87_sup_mem_wr;
     wire  [7:0]  x87_fvec;
     wire  [31:0] x87_res, x87_t0_out, x87_t1_out, x87_t2_out, x87_t3_out;
@@ -806,7 +1031,7 @@ module z486
         .cs_sel            (segs[ZSEG_CS].sel),
         .osz32             (ex_mar.osz32),
         .mar_fop           ((!ex_mar.pfx_0f && (ex_mar.opcode[7:3] == 5'b11011))
-                            ? {ex_mar.opcode[2:0], ex_mar.modrm} : 11'd0),
+                            ? {ex_mar.opcode[2:0], ex_mar.mod, ex_mar.reg_f, ex_mar.rm} : 11'd0),
         .eff_seg           (x87_eff_seg),
         .eff_seg_sel       (segs[x87_eff_seg].sel),
         .ea_off            (x87_ea_off),
@@ -831,6 +1056,8 @@ module z486
         .fast_reg_ready    (x87_fast_reg_ready),
         .fast_pop_ready    (x87_fast_pop_ready),
         .fast_m32_ready    (x87_fast_m32_ready),
+        .fast_fnstsw_ready (x87_fast_fnstsw_ready),
+        .fast_status_word  (x87_fast_status_word),
         .busy              (x87_busy),
         .done              (x87_done),
         .fault_valid       (x87_fault),
@@ -896,17 +1123,13 @@ module z486
         .pe               (pe),
         .vm               (vm),
         .cpl_in           (cpl),
-        .cr0_in           (CR0),
-        .cr3_in           (CR3),
-        .dr6_in           (DR6),
-        .dr7_in           (DR7),
-        .eflags_in        (EFLAGS),
+        .eflags_in        (eflags_arch),
         .eip_in           (EIP),
         .macro_eip_in     (macro_eip),
         .insn_len_in      (ex_mar.insn_len),
         .osz32_in         (ex_mar.osz32),
         .mar_sreg_in      (ex_mar.sreg_idx),
-        .gpr_in           (gpr),
+        .gpr_in           (gm),
         .segs_in          (segs),
         .gdtr_base_in     (gdtr_base),
         .gdtr_limit_in    (gdtr_limit),
@@ -989,42 +1212,21 @@ module z486
     // =========================================================================
     // Helper Functions (Pure Combinational, Matching exec_uop.c / alu_ops.c)
     // =========================================================================
-    function automatic logic [6:0] resolve_bits_fn(
+    function automatic logic [1:0] resolve_sz_fn(
         input z486_mar_t m,
         input logic       ss_db,
         input logic [2:0] sz_mode
     );
         begin
             case (sz_mode)
-                SZ_8:    resolve_bits_fn = 7'd8;
-                SZ_16:   resolve_bits_fn = 7'd16;
-                SZ_32:   resolve_bits_fn = 7'd32;
-                SZ_64:   resolve_bits_fn = 7'd64;
-                SZ_ASZ:  resolve_bits_fn = m.asz32 ? 7'd32 : 7'd16;
-                SZ_SASZ: resolve_bits_fn = ss_db ? 7'd32 : 7'd16;
-                SZ_MAR:  resolve_bits_fn = m.opcode[0] ? (m.osz32 ? 7'd32 : 7'd16) : 7'd8;
-                default: resolve_bits_fn = m.osz32 ? 7'd32 : 7'd16;
-            endcase
-        end
-    endfunction
-
-    function automatic logic [3:0] bits_to_bytes_fn(input logic [6:0] b);
-        begin
-            case (b)
-                7'd8:    bits_to_bytes_fn = 4'd1;
-                7'd16:   bits_to_bytes_fn = 4'd2;
-                7'd64:   bits_to_bytes_fn = 4'd8;
-                default: bits_to_bytes_fn = 4'd4;
-            endcase
-        end
-    endfunction
-
-    function automatic logic [31:0] width_mask_fn(input logic [6:0] b);
-        begin
-            case (b)
-                7'd8:    width_mask_fn = 32'h0000_00FF;
-                7'd16:   width_mask_fn = 32'h0000_FFFF;
-                default: width_mask_fn = 32'hFFFF_FFFF;
+                SZ_8:    resolve_sz_fn = 2'd0;
+                SZ_16:   resolve_sz_fn = 2'd1;
+                SZ_32:   resolve_sz_fn = 2'd2;
+                SZ_64:   resolve_sz_fn = 2'd3;
+                SZ_ASZ:  resolve_sz_fn = m.asz32 ? 2'd2 : 2'd1;
+                SZ_SASZ: resolve_sz_fn = ss_db   ? 2'd2 : 2'd1;
+                SZ_MAR:  resolve_sz_fn = m.opcode[0] ? (m.osz32 ? 2'd2 : 2'd1) : 2'd0;
+                default: resolve_sz_fn = m.osz32 ? 2'd2 : 2'd1;
             endcase
         end
     endfunction
@@ -1045,7 +1247,7 @@ module z486
                 SEG_MAR_SR: sidx = m.sreg_idx;
                 SEG_TR:     sidx = ZSEG_TR;
                 SEG_LINEAR: begin is_lin = 1'b1; sidx = ZSEG_DS; end
-                default:    sidx = m.seg_ovr_valid ? m.seg_ovr : m.default_seg;
+                default:    sidx = m.eff_data_seg;
             endcase
         end
     endfunction
@@ -1242,17 +1444,15 @@ module z486
         input logic [1:0]  cpl_v,
         input z486_mar_t  m,
         input logic        ss_db,
-        input logic [31:0] ecx_v,
+        input logic        ecx_zero_v,
         input logic [31:0] t0_v,
         input logic        palt_v,
         input logic        palt2_v,
         input logic        irq_ev_v
     );
         logic [1:0]  iopl;
-        logic [31:0] cnt_asz;
         begin
             iopl    = f[13:12];
-            cnt_asz = m.asz32 ? ecx_v : {16'd0, ecx_v[15:0]};
             case (ucond)
                 UCOND_MAR_CC:    eval_ucond_fn = eval_cc4_fn(f, m.opcode[3:0]);
                 UCOND_Z:         eval_ucond_fn = f[EFL_BIT_ZF];
@@ -1273,8 +1473,8 @@ module z486
                 UCOND_OSZ32:     eval_ucond_fn = m.osz32;
                 UCOND_ASZ32:     eval_ucond_fn = m.asz32;
                 UCOND_SASZ32:    eval_ucond_fn = ss_db;
-                UCOND_ECX_Z:     eval_ucond_fn = (cnt_asz == 32'd0);
-                UCOND_ECX_NZ:    eval_ucond_fn = (cnt_asz != 32'd0);
+                UCOND_ECX_Z:     eval_ucond_fn = ecx_zero_v;
+                UCOND_ECX_NZ:    eval_ucond_fn = !ecx_zero_v;
                 UCOND_T0_Z:      eval_ucond_fn = (t0_v == 32'd0);
                 UCOND_T0_NZ:     eval_ucond_fn = (t0_v != 32'd0);
                 UCOND_T0_NEG:    eval_ucond_fn = t0_v[31];
@@ -1282,8 +1482,8 @@ module z486
                 UCOND_PROT_ALT:  eval_ucond_fn = palt_v;
                 UCOND_PROT_ALT2: eval_ucond_fn = palt2_v;
                 UCOND_REP_F3:    eval_ucond_fn = (m.rep_pfx == 2'd3);
-                UCOND_REP_CONT:  eval_ucond_fn = (cnt_asz != 32'd0) && !irq_ev_v;
-                UCOND_REP_STOP:  eval_ucond_fn = (cnt_asz == 32'd0) ||
+                UCOND_REP_CONT:  eval_ucond_fn = !ecx_zero_v && !irq_ev_v;
+                UCOND_REP_STOP:  eval_ucond_fn = ecx_zero_v ||
                                                  ((m.rep_pfx == 2'd2) ? f[EFL_BIT_ZF] : !f[EFL_BIT_ZF]);
                 UCOND_IRQ_PEND:  eval_ucond_fn = irq_ev_v;
                 UCOND_ALWAYS:    eval_ucond_fn = 1'b1;
@@ -1340,7 +1540,7 @@ module z486
         end
     endfunction
 
-    // Single-cycle ALU/Bit/Convert Core (uses pre-registered eff_op / is_sub / use_cf -> -3.5 ns!)
+    // Single-cycle ALU/Bit/Convert Core (lazy ZF/SF/PF via upd_szp_o -> fres_r cuts 32b NOR & 8b XOR off EX!)
     function automatic void alu_core_fn(
         input  logic [5:0]  eff_op,
         input  logic        is_sub,
@@ -1351,13 +1551,12 @@ module z486
         input  logic [2:0]  fctl,
         input  logic [31:0] efl_in,
         output logic [31:0] res_o,
-        output logic [31:0] efl_o
+        output logic [31:0] efl_o,
+        output logic        upd_szp_o
     );
         logic [31:0] wm, ua, ub, b_term, r, f;
         logic [32:0] full;
         logic        is_b8, is_b16, cin, cin_term, msb_a, msb_b, msb_r, cf_o, of_o, af_o, upd_szp;
-        logic [4:0]  bidx;
-        logic [31:0] bmask;
         begin
             is_b8   = (sz_enc == 2'd0);
             is_b16  = (sz_enc == 2'd1);
@@ -1422,21 +1621,14 @@ module z486
                 OP_MOVSX16:   r = {{16{a_in[15]}}, a_in[15:0]} & wm;
                 OP_CBW_CWDE:  r = is_b16 ? {16'd0, {8{a_in[7]}}, a_in[7:0]}
                                          : {{16{a_in[15]}}, a_in[15:0]};
-                OP_CWD_CDQ:   r = is_b16 ? (a_in[15] ? 32'h0000_FFFF : 32'd0)
-                                         : (a_in[31] ? 32'hFFFF_FFFF : 32'd0);
                 OP_BSWAP:     r = {a_in[7:0], a_in[15:8], a_in[23:16], a_in[31:24]};
 
                 default: r = 32'd0;
             endcase
 
-            if (upd_szp) begin
-                f[EFL_BIT_SF] = is_b8 ? r[7] : (is_b16 ? r[15] : r[31]);
-                f[EFL_BIT_ZF] = (r == 32'd0);
-                f[EFL_BIT_PF] = ~(^r[7:0]);
-            end
-
-            res_o = r;
-            efl_o = f;
+            res_o     = r;
+            efl_o     = f;
+            upd_szp_o = upd_szp;
         end
     endfunction
 
@@ -1485,7 +1677,7 @@ module z486
     );
         logic [7:0]  al, ah, adj8, r8, p8;
         logic        af, cf, lo_adj, hi_adj, lo_c, cond, of8;
-        logic [15:0] sum16, prod16;
+        logic [15:0] sum16;
         logic [8:0]  add9;
         logic [4:0]  nib5;
         begin
@@ -1583,13 +1775,19 @@ module z486
     (* maxfan = 32 *) reg skid_valid;
     z486_mar_t    skid_mar;
     z486_ea_ctl_t skid_ea_ctl;
+    reg  [2:0]  skid_fast_amode;
+    reg         skid_fast_is_push;
+    reg         skid_fast_is_leave;
     reg  [31:0] skid_macro_eip;
     reg  [1:0]  skid_fetch_fkind;
     reg  [31:0] skid_fetch_pflin;
     reg  [2:0]  skid_fetch_pfcode;
     reg         skid_pred_taken;
     reg  [1:0]  skid_pred_ctr;
+    reg  [11:0] skid_pred_pht_idx;
     reg  [31:0] skid_pred_tgt;
+    reg  [1:0]  skid_rsb_sp;
+    reg  [2:0]  skid_rsb_cnt;
     reg  [79:0] skid_uop_raw;
     reg  [5:0]  skid_disp_attr;
     reg  [2:0]  skid_rep_slot;
@@ -1604,13 +1802,19 @@ module z486
     z486_ea_ctl_t iq_ea_ctl;
     assign      iq_mar          = skid_valid ? skid_mar          : d2_mar;
     assign      iq_ea_ctl       = skid_valid ? skid_ea_ctl       : d2_ea_ctl_in;
+    wire [2:0]  iq_fast_amode   = skid_valid ? skid_fast_amode   : d2_fast_amode_in;
+    wire        iq_fast_is_push = skid_valid ? skid_fast_is_push : d2_fast_is_push_in;
+    wire        iq_fast_is_leave= skid_valid ? skid_fast_is_leave: d2_fast_is_leave_in;
     wire [31:0] iq_macro_eip    = skid_valid ? skid_macro_eip    : d2_macro_eip;
     wire [1:0]  iq_fetch_fkind  = skid_valid ? skid_fetch_fkind  : d2_fetch_fkind;
     wire [31:0] iq_fetch_pflin  = skid_valid ? skid_fetch_pflin  : d2_fetch_pflin;
     wire [2:0]  iq_fetch_pfcode = skid_valid ? skid_fetch_pfcode : d2_fetch_pfcode;
     wire        iq_pred_taken   = skid_valid ? skid_pred_taken   : d2_pred_taken;
     wire [1:0]  iq_pred_ctr     = skid_valid ? skid_pred_ctr     : d2_pred_ctr;
+    wire [11:0] iq_pred_pht_idx = skid_valid ? skid_pred_pht_idx : d2_pred_pht_idx;
     wire [31:0] iq_pred_tgt     = skid_valid ? skid_pred_tgt     : d2_pred_tgt;
+    wire [1:0]  iq_rsb_sp       = skid_valid ? skid_rsb_sp       : d2_rsb_sp;
+    wire [2:0]  iq_rsb_cnt      = skid_valid ? skid_rsb_cnt      : d2_rsb_cnt;
     wire [79:0] iq_uop_raw      = skid_valid ? skid_uop_raw      : d2_uop_raw_in;
     wire [5:0]  iq_disp_attr    = skid_valid ? skid_disp_attr    : d2_disp_attr_in;
     wire [2:0]  iq_rep_slot     = skid_valid ? skid_rep_slot     : d2_rep_slot_in;
@@ -1672,7 +1876,7 @@ module z486
             iq_fault_err     = {13'd0, iq_fetch_pfcode};
             iq_fault_cr2_we  = 1'b1;
             iq_fault_cr2_val = iq_fetch_pflin;
-        end else if (iq_fetch_fkind == 2'd1 || iq_mar.len_gt15) begin
+        end else if (iq_fetch_fkind == 2'd1) begin
             iq_non_bp_fault  = 1'b1;
             iq_fault_vec     = 8'd13;
             iq_fault_herr    = 1'b1;
@@ -1723,12 +1927,78 @@ module z486
         end
     endfunction
 
+    function automatic logic [31:0] ea_fwd_sel32_fn(
+        input logic [2:0]  idx,
+        input logic [31:0] raw_v,
+        input logic        m_en,
+        input logic [7:0]  m_mask,
+        input logic [1:0]  m_wb_sz,
+        input logic [31:0] m_val,
+        input logic        e_en,
+        input logic [7:0]  e_mask,
+        input logic        e_hi8,
+        input logic [1:0]  e_wb_sz,
+        input logic [31:0] e_val
+    );
+        begin
+            if (m_en && m_mask[idx]) begin
+                ea_fwd_sel32_fn = (m_wb_sz == 2'd1) ? {raw_v[31:16], m_val[15:0]} : m_val;
+            end else if (e_en && e_mask[idx]) begin
+                ea_fwd_sel32_fn = e_hi8             ? {raw_v[31:16], e_val[7:0], raw_v[7:0]} :
+                                  (e_wb_sz == 2'd0) ? {raw_v[31:8],  e_val[7:0]}             :
+                                  (e_wb_sz == 2'd1) ? {raw_v[31:16], e_val[15:0]}            :
+                                                      e_val;
+            end else begin
+                ea_fwd_sel32_fn = raw_v;
+            end
+        end
+    endfunction
+
+    function automatic logic [15:0] ea_fwd_sel16_fn(
+        input logic [2:0]  idx,
+        input logic [15:0] raw_v,
+        input logic        m_en,
+        input logic [7:0]  m_mask,
+        input logic [31:0] m_val,
+        input logic        e_en,
+        input logic [7:0]  e_mask,
+        input logic        e_hi8,
+        input logic [1:0]  e_wb_sz,
+        input logic [31:0] e_val
+    );
+        begin
+            if (m_en && m_mask[idx]) begin
+                ea_fwd_sel16_fn = m_val[15:0];
+            end else if (e_en && e_mask[idx]) begin
+                ea_fwd_sel16_fn = e_hi8             ? {e_val[7:0], raw_v[7:0]} :
+                                  (e_wb_sz == 2'd0) ? {raw_v[15:8], e_val[7:0]} :
+                                                      e_val[15:0];
+            end else begin
+                ea_fwd_sel16_fn = raw_v;
+            end
+        end
+    endfunction
+
     function automatic void calc_uop_addr_fn(
         input  z486_uop_t    u,
         input  z486_mar_t    m,
         input  z486_ea_ctl_t ea_ctl,
+        input  logic [2:0]    amode_fast,
+        input  logic [2:0]    seg_sel_fast,
+        input  logic          is_push_fast,
+        input  logic          is_leave_fast,
         input  logic [31:0]   g [0:7],
-        input  logic [31:0]   g_raw [0:7],
+        input  logic [31:0]   fast_esi,
+        input  logic [31:0]   fast_edi,
+        input  logic          m_fwd_en,
+        input  logic [7:0]    m_fwd_mask,
+        input  logic [1:0]    m_wb_sz,
+        input  logic [31:0]   m_fwd_val,
+        input  logic          e_fwd_en,
+        input  logic [7:0]    e_fwd_mask,
+        input  logic          e_dst_hi8,
+        input  logic [1:0]    e_wb_sz,
+        input  logic [31:0]   e_fwd_val,
         input  z486_seg_t    s [0:7],
         input  logic [31:0]   tmpa_v,
         input  logic [31:0]   ss_base_plus_sp,
@@ -1740,172 +2010,187 @@ module z486
         output logic          adv_esi_o,
         output logic          adv_edi_o
     );
-        logic        s32;
+        logic        s32, use_fast_lin32, use_stk_lin32;
         logic [2:0]  def_sidx;
         logic [15:0] ea_off16_val;
-        logic [31:0] def_base, ea_off32, ea_off_raw, ea_base_disp_fast, ea_ix_v, ea_bs_v, ea_idx_bs;
-        logic [31:0] ea_lin32_fast, ea_lin16_fast, ea_lin_fast;
-        logic [31:0] sp_push_raw, sp_pop_raw, stk_push_off, stk_pop_off, stk_push_lin, stk_pop_lin;
-        logic [31:0] leave_off, leave_lin, esi_off, esi_lin, edi_off, edi_lin;
-        logic [31:0] bx_v, al_v, bxal_off, bxal_lin, tmpa_lin;
-        logic signed [5:0] push_bytes_s, stk_push_delta;
+        logic [31:0] def_base, ea_off32, ea_off_raw, ea_ix_v, ea_bs_v;
+        logic [31:0] ea_lin32_fast, sp_raw, stk_off, stk_lin32;
+        logic [31:0] leave_off, esi_off, edi_off, bx_v, al_v, bxal_off;
+        logic [31:0] other_base, other_off, other_lin;
+        logic signed [5:0] push_bytes_s, stk_d;
         begin
             // Pre-compute ALL candidate offsets & linear addresses strictly from pure FFs
             // (ZERO u_disp_op_rom / sz_mode / seg_sel dependency before ANY adder -> cuts -3.0ns M10K-to-M10K path!)
             s32               = s[ZSEG_SS].flags[7];
-            def_sidx          = m.seg_ovr_valid ? m.seg_ovr : m.default_seg;
+            def_sidx          = m.eff_data_seg;
             def_base          = s[def_sidx].base;
-            resolve_seg_fn(m, u.seg_sel, slin_o, sidx_o);
+            resolve_seg_fn(m, seg_sel_fast, slin_o, sidx_o);
 
-            // Predecoded flat 10-bit ea_ctl drives GPR read muxes directly with ONE 32-bit `<< sc` shifter!
-            ea_ix_v           = ea_ctl.ix_en ? (g_raw[ea_ctl.ix_idx] << ea_ctl.sc) : 32'd0;
-            ea_bs_v           = ea_ctl.bs_en ? g_raw[ea_ctl.bs_idx]                : 32'd0;
-            ea_idx_bs         = ea_ix_v + ea_bs_v;
-            ea_off32          = ea_idx_bs + m.disp;
-            ea_base_disp_fast = def_base + m.disp;
-            ea_lin32_fast     = ea_base_disp_fast + ea_idx_bs;
+            // Apply M/E forwarding ONLY on the 2 selected 32-bit operands (saves ~550 ALMs vs 8x32b keep array!)
+            begin
+                logic [31:0] ea_sp_d32, ea_ix_sel, ea_bs_sel;
+                logic [31:0] os1, oc1, os2, oc2, ls1, lc1, ls2, lc2;
+                ea_sp_d32         = (!m.moffs && s32 && ea_ctl.bs_en && (ea_ctl.bs_idx == 3'd4)) ? {{26{ex_sp_delta[5]}}, ex_sp_delta} :
+                                    (!m.moffs && s32 && ea_ctl.ix_en && (ea_ctl.ix_idx == 3'd4)) ? ({{26{ex_sp_delta[5]}}, ex_sp_delta} << ea_ctl.sc) :
+                                                                                                   32'd0;
+                ea_ix_sel         = ea_fwd_sel32_fn(ea_ctl.ix_idx, g[ea_ctl.ix_idx], m_fwd_en, m_fwd_mask, m_wb_sz, m_fwd_val,
+                                                    e_fwd_en, e_fwd_mask, e_dst_hi8, e_wb_sz, e_fwd_val);
+                ea_bs_sel         = ea_fwd_sel32_fn(ea_ctl.bs_idx, g[ea_ctl.bs_idx], m_fwd_en, m_fwd_mask, m_wb_sz, m_fwd_val,
+                                                    e_fwd_en, e_fwd_mask, e_dst_hi8, e_wb_sz, e_fwd_val);
+                ea_ix_v           = (!m.moffs && ea_ctl.ix_en) ? (ea_ix_sel << ea_ctl.sc) : 32'd0;
+                ea_bs_v           = (!m.moffs && ea_ctl.bs_en) ? ea_bs_sel                : 32'd0;
+                // Carry-Save Adder (CSA) trees: collapse 4 serial 32-bit carry chains into ONE CPA!
+                // ex_sp_delta enters at the final CSA so m_valid_r -> d2_vipt_lin -> L1D M10K drops 3 carry chains.
+                os1               = m.disp ^ ea_bs_v ^ ea_ix_v;
+                oc1               = ((m.disp & ea_bs_v) | (m.disp & ea_ix_v) | (ea_bs_v & ea_ix_v)) << 1;
+                os2               = os1 ^ oc1 ^ ea_sp_d32;
+                oc2               = ((os1 & oc1) | (os1 & ea_sp_d32) | (oc1 & ea_sp_d32)) << 1;
+                ea_off32          = os2 + oc2;
+                ls1               = os1 ^ oc1 ^ def_base;
+                lc1               = ((os1 & oc1) | (os1 & def_base) | (oc1 & def_base)) << 1;
+                ls2               = ls1 ^ lc1 ^ ea_sp_d32;
+                lc2               = ((ls1 & lc1) | (ls1 & ea_sp_d32) | (lc1 & ea_sp_d32)) << 1;
+                ea_lin32_fast     = ls2 + lc2;
+            end
 
-            // Strictly separate 16-bit EA offset so ea_off32 NEVER feeds def_base + ...!
+            // Strictly separate 16-bit EA offset
             if (m.moffs || (m.mod == 2'd0 && m.rm == 3'd6)) begin
                 ea_off16_val = m.disp[15:0];
             end else begin
+                logic [2:0]  b16_idx, i16_idx;
+                logic        b16_en, i16_en;
                 logic [15:0] b16, i16, d16;
-                case (m.rm)
-                    3'd0, 3'd1, 3'd7: b16 = g_raw[3][15:0];
-                    3'd2, 3'd3, 3'd6: b16 = g_raw[5][15:0];
-                    default:          b16 = 16'd0;
-                endcase
-                case (m.rm)
-                    3'd0, 3'd2, 3'd4: i16 = g_raw[6][15:0];
-                    3'd1, 3'd3, 3'd5: i16 = g_raw[7][15:0];
-                    default:          i16 = 16'd0;
-                endcase
+                b16_idx = (m.rm == 3'd0 || m.rm == 3'd1 || m.rm == 3'd7) ? 3'd3 : 3'd5;
+                b16_en  = (m.rm != 3'd4) && (m.rm != 3'd5);
+                b16     = b16_en ? ea_fwd_sel16_fn(b16_idx, g[b16_idx][15:0], m_fwd_en, m_fwd_mask, m_fwd_val,
+                                                   e_fwd_en, e_fwd_mask, e_dst_hi8, e_wb_sz, e_fwd_val) : 16'd0;
+                i16_idx = (m.rm == 3'd0 || m.rm == 3'd2 || m.rm == 3'd4) ? 3'd6 : 3'd7;
+                i16_en  = (m.rm <= 3'd5);
+                i16     = i16_en ? ea_fwd_sel16_fn(i16_idx, g[i16_idx][15:0], m_fwd_en, m_fwd_mask, m_fwd_val,
+                                                   e_fwd_en, e_fwd_mask, e_dst_hi8, e_wb_sz, e_fwd_val) : 16'd0;
                 if (m.mod == 2'd1)      d16 = {{8{m.disp[7]}}, m.disp[7:0]};
                 else if (m.mod == 2'd2) d16 = m.disp[15:0];
                 else                    d16 = 16'd0;
                 ea_off16_val = (b16 + i16) + d16;
             end
-            ea_lin16_fast = def_base + {16'd0, ea_off16_val};
             ea_off_raw    = m.asz32 ? (m.moffs ? m.disp : ea_off32) : {16'd0, ea_off16_val};
-            ea_lin_fast   = m.asz32 ? (m.moffs ? ea_base_disp_fast : ea_lin32_fast) : ea_lin16_fast;
 
-            // Stack PUSH / POP / LEAVE pure-FF precomputations (all MEM_PUSH use SZ_OPSZ = osz32 ? 4 : 2)
-            push_bytes_s   = m.osz32 ? 6'sd4 : 6'sd2;
-            stk_push_delta = ex_sp_delta - push_bytes_s;
-            sp_push_raw    = g_raw[4] + {{26{stk_push_delta[5]}}, stk_push_delta};
-            sp_pop_raw     = g_raw[4] + {{26{ex_sp_delta[5]}}, ex_sp_delta};
-            stk_push_off   = s32 ? sp_push_raw : {16'd0, sp_push_raw[15:0]};
-            stk_pop_off    = s32 ? sp_pop_raw  : {16'd0, sp_pop_raw[15:0]};
-            stk_push_lin   = s32 ? (ss_base_plus_sp + {{26{stk_push_delta[5]}}, stk_push_delta})
-                                 : (s[ZSEG_SS].base + {16'd0, sp_push_raw[15:0]});
-            stk_pop_lin    = s32 ? (ss_base_plus_sp + {{26{ex_sp_delta[5]}}, ex_sp_delta})
-                                 : (s[ZSEG_SS].base + {16'd0, sp_pop_raw[15:0]});
-            leave_off      = s32 ? g_raw[5] : {16'd0, g_raw[5][15:0]};
-            leave_lin      = s[ZSEG_SS].base + leave_off;
+            // Stack PUSH / POP / LEAVE (shared push/pop adder: select 6-bit delta before 32-bit add)
+            push_bytes_s = m.osz32 ? 6'sd4 : 6'sd2;
+            stk_d        = is_push_fast ? (ex_sp_delta - push_bytes_s) : ex_sp_delta;
+            sp_raw       = g[4] + {{26{stk_d[5]}}, stk_d};
+            stk_off      = s32 ? sp_raw : {16'd0, sp_raw[15:0]};
+            stk_lin32    = ss_base_plus_sp + {{26{stk_d[5]}}, stk_d};
+            leave_off    = s32 ? g[5] : {16'd0, g[5][15:0]};
 
-            // String & XLAT pure-FF precomputations
-            esi_off  = m.asz32 ? g[6] : {16'd0, g[6][15:0]};
-            esi_lin  = def_base + esi_off;
-            edi_off  = m.asz32 ? g[7] : {16'd0, g[7][15:0]};
-            edi_lin  = s[ZSEG_ES].base + edi_off;
-            bx_v     = m.asz32 ? g_raw[3] : {16'd0, g_raw[3][15:0]};
-            al_v     = {24'd0, g_raw[0][7:0]};
+            // String & XLAT offsets (all non-EA32/non-STK32 linear adds share ONE other_base + other_off adder)
+            esi_off  = m.asz32 ? fast_esi : {16'd0, fast_esi[15:0]};
+            edi_off  = m.asz32 ? fast_edi : {16'd0, fast_edi[15:0]};
+            bx_v     = m.asz32 ? g[3] : {16'd0, g[3][15:0]};
+            al_v     = {24'd0, g[0][7:0]};
             bxal_off = m.asz32 ? (bx_v + al_v) : {16'd0, 16'(bx_v + al_v)};
-            bxal_lin = def_base + bxal_off;
-            tmpa_lin = slin_o ? tmpa_v : (s[sidx_o].base + tmpa_v);
 
-            off_o     = 32'd0;
-            lin_o     = 32'd0;
-            adv_esi_o = 1'b0;
-            adv_edi_o = 1'b0;
+            off_o          = 32'd0;
+            other_base     = def_base;
+            other_off      = 32'd0;
+            use_fast_lin32 = 1'b0;
+            use_stk_lin32  = 1'b0;
+            adv_esi_o      = 1'b0;
+            adv_edi_o      = 1'b0;
 
-            // Flat 1-LUT-level selection from precomputed pure-FF addresses!
-            if (u.mem_op != MEM_NONE && u.mem_op != MEM_IO_RD && u.mem_op != MEM_IO_WR) begin
-                case (u.addr_mode)
-                    ADDR_EA: begin
-                        off_o = ea_off_raw;
-                        lin_o = ea_lin_fast;
+            // Driven by pure-FF amode_fast/is_leave_fast (cuts u_disp_op_rom/u_disp_grp_rom off Add43 -> dcache!)
+            case (amode_fast)
+                ADDR_EA: begin
+                    off_o          = ea_off_raw;
+                    other_base     = def_base;
+                    other_off      = {16'd0, ea_off16_val};
+                    use_fast_lin32 = m.asz32;
+                end
+                ADDR_STACK: begin
+                    slin_o     = 1'b0;
+                    sidx_o     = ZSEG_SS;
+                    other_base = s[ZSEG_SS].base;
+                    if (is_leave_fast) begin
+                        off_o     = leave_off;
+                        other_off = leave_off;
+                    end else begin
+                        off_o         = stk_off;
+                        other_off     = stk_off;
+                        use_stk_lin32 = s32;
                     end
-                    ADDR_STACK: begin
-                        slin_o = 1'b0;
-                        sidx_o = ZSEG_SS;
-                        if (u.op == OP_LEAVE) begin
-                            off_o = leave_off;
-                            lin_o = leave_lin;
-                        end else if (u.mem_op == MEM_PUSH) begin
-                            off_o = stk_push_off;
-                            lin_o = stk_push_lin;
-                        end else begin
-                            off_o = stk_pop_off;
-                            lin_o = stk_pop_lin;
-                        end
-                    end
-                    ADDR_TMPA: begin
-                        off_o = tmpa_v;
-                        lin_o = tmpa_lin;
-                    end
-                    ADDR_ESI: begin
-                        off_o     = esi_off;
-                        lin_o     = esi_lin;
-                        adv_esi_o = 1'b1;
-                    end
-                    ADDR_EDI: begin
-                        slin_o    = 1'b0;
-                        sidx_o    = ZSEG_ES;
-                        off_o     = edi_off;
-                        lin_o     = edi_lin;
-                        adv_edi_o = 1'b1;
-                    end
-                    ADDR_EBX_AL: begin
-                        off_o = bxal_off;
-                        lin_o = bxal_lin;
-                    end
-                    default: begin
-                        off_o = 32'd0;
-                        lin_o = 32'd0;
-                    end
-                endcase
-            end else if (((u.op == OP_X87_DISPATCH) && (m.mod != 2'd3)) ||
-                         (u.op == OP_LEA) || (u.op == OP_EA_CALC) || (u.op == OP_BT_EA)) begin
-                off_o = ea_off_raw;
-                lin_o = ea_lin_fast;
-            end
+                end
+                ADDR_TMPA: begin
+                    off_o      = tmpa_v;
+                    other_base = slin_o ? 32'd0 : s[sidx_o].base;
+                    other_off  = tmpa_v;
+                end
+                ADDR_ESI: begin
+                    off_o      = esi_off;
+                    other_base = def_base;
+                    other_off  = esi_off;
+                    adv_esi_o  = (u.mem_op != MEM_NONE) && (u.mem_op != MEM_IO_RD) && (u.mem_op != MEM_IO_WR);
+                end
+                ADDR_EDI: begin
+                    slin_o     = 1'b0;
+                    sidx_o     = ZSEG_ES;
+                    off_o      = edi_off;
+                    other_base = s[ZSEG_ES].base;
+                    other_off  = edi_off;
+                    adv_edi_o  = (u.mem_op != MEM_NONE) && (u.mem_op != MEM_IO_RD) && (u.mem_op != MEM_IO_WR);
+                end
+                ADDR_EBX_AL: begin
+                    off_o      = bxal_off;
+                    other_base = def_base;
+                    other_off  = bxal_off;
+                end
+                default: begin
+                    off_o      = 32'd0;
+                    other_base = 32'd0;
+                    other_off  = 32'd0;
+                end
+            endcase
+            other_lin = other_base + other_off;
+            lin_o     = use_fast_lin32 ? ea_lin32_fast :
+                        use_stk_lin32  ? stk_lin32 :
+                                         other_lin;
         end
     endfunction
 
-    function automatic logic [7:0] uop_addr_gpr_mask_fn(input z486_uop_t u, input z486_mar_t m);
+    function automatic logic [7:0] uop_addr_gpr_mask_fn(
+        input z486_uop_t    u,
+        input z486_mar_t    m,
+        input z486_ea_ctl_t ea_ctl,
+        input logic [2:0]   amode_fast,
+        input logic         is_leave_fast
+    );
         logic [7:0] msk;
-        logic [2:0] amode;
         logic       is_ea_op;
         begin
             msk      = 8'd0;
             is_ea_op = ((u.op == OP_X87_DISPATCH) && (m.mod != 2'd3)) ||
                        (u.op == OP_LEA) || (u.op == OP_EA_CALC) || (u.op == OP_BT_EA);
-            amode    = ((u.mem_op == MEM_NONE) && is_ea_op) ? ADDR_EA : u.addr_mode;
             if (((u.mem_op != MEM_NONE) && (u.mem_op != MEM_IO_RD) && (u.mem_op != MEM_IO_WR)) || is_ea_op) begin
-                case (amode)
+                case (amode_fast)
                     ADDR_EA: begin
-                        if (m.asz32) begin
-                            if (m.has_sib) begin
-                                if (!(m.mod == 2'd0 && m.sib[2:0] == 3'd5)) msk = msk | (8'd1 << m.sib[2:0]);
-                                if (m.sib[5:3] != 3'd4)                     msk = msk | (8'd1 << m.sib[5:3]);
-                            end else if (!(m.mod == 2'd0 && m.rm == 3'd5)) begin
-                                msk = msk | (8'd1 << m.rm);
+                        if (!m.moffs) begin
+                            if (m.asz32) begin
+                                if (ea_ctl.bs_en) msk = msk | (8'd1 << ea_ctl.bs_idx);
+                                if (ea_ctl.ix_en) msk = msk | (8'd1 << ea_ctl.ix_idx);
+                            end else if (!(m.mod == 2'd0 && m.rm == 3'd6)) begin
+                                case (m.rm)
+                                    3'd0: msk = 8'h48; // BX, SI
+                                    3'd1: msk = 8'h88; // BX, DI
+                                    3'd2: msk = 8'h60; // BP, SI
+                                    3'd3: msk = 8'hA0; // BP, DI
+                                    3'd4: msk = 8'h40; // SI
+                                    3'd5: msk = 8'h80; // DI
+                                    3'd6: msk = 8'h20; // BP
+                                    3'd7: msk = 8'h08; // BX
+                                endcase
                             end
-                        end else if (!(m.mod == 2'd0 && m.rm == 3'd6)) begin
-                            case (m.rm)
-                                3'd0: msk = 8'h48; // BX, SI
-                                3'd1: msk = 8'h88; // BX, DI
-                                3'd2: msk = 8'h60; // BP, SI
-                                3'd3: msk = 8'hA0; // BP, DI
-                                3'd4: msk = 8'h40; // SI
-                                3'd5: msk = 8'h80; // DI
-                                3'd6: msk = 8'h20; // BP
-                                3'd7: msk = 8'h08; // BX
-                            endcase
                         end
                     end
-                    ADDR_STACK:  msk = (u.op == OP_LEAVE) ? 8'h20 : 8'h10;
+                    ADDR_STACK:  msk = is_leave_fast ? 8'h20 : 8'h10;
                     ADDR_ESI:    msk = 8'h40;
                     ADDR_EDI:    msk = 8'h80;
                     ADDR_EBX_AL: msk = 8'h09;
@@ -1963,11 +2248,19 @@ module z486
             if (u.op == OP_LEAVE || u.sec_op == SEC_ESP_ADD_IMM) begin
                 msk = msk | 8'h10;
             end
+            if ((u.op == OP_MUL || u.op == OP_IMUL) && (u.dst == REG_EAX) && (u.imm15 == 15'd0) && !is_b8) begin
+                msk = msk | 8'h04; // 1-op MUL/IMUL writes EDX high product
+            end
             uop_wb_non_ptr_mask_fn = msk;
         end
     endfunction
 
-    function automatic logic uop_is_latch_wb_fn(input z486_uop_t u);
+    function automatic logic uop_is_latch_wb_fn(
+        input z486_uop_t u,
+        input logic      cs_lim_max,
+        input logic      cs_lim_ge64k,
+        input logic      osz32
+    );
         logic is_only_st;
         begin
             is_only_st = (u.mem_op == MEM_STORE) || (u.mem_op == MEM_PUSH) || (u.mem_op == MEM_STORE_SYS);
@@ -1977,21 +2270,28 @@ module z486
                 (u.op == OP_BCD && u.imm15 != BCD_AAM) ||
                 (u.op == OP_JMP_NEAR_ABS) ||
                 (u.op == OP_CALL_NEAR_ABS) ||
+                (u.op == OP_RET_NEAR && !(cs_lim_max || (!osz32 && cs_lim_ge64k))) ||
+                (u.op == OP_LOOP) ||
                 (u.op == OP_BOUND) ||
                 (u.op == OP_BT_EA) ||
-                (u.op == OP_FLAGS_CTL && (u.imm15 == FCTL_LAHF || u.imm15 == FCTL_PUSHF_BUILD)) ||
+                (u.op == OP_FLAGS_CTL && (u.imm15 == FCTL_LAHF || u.imm15 == FCTL_PUSHF_BUILD ||
+                                          u.imm15 == FCTL_CLI  || u.imm15 == FCTL_STI ||
+                                          u.imm15 == FCTL_POPF_COMMIT)) ||
                 (u.op == OP_DTBL_OP && (u.imm15 != DTBL_LGDT) && (u.imm15 != DTBL_LIDT)) ||
-                (u.op == OP_SYS_OP && (u.imm15 == SYS_MOV_FROM_CR || u.imm15 == SYS_MOV_FROM_DR || u.imm15 == SYS_MOV_FROM_TR)) ||
+                (u.op == OP_SYS_OP) ||
+                (u.op == OP_EVENT_OP) ||
                 (u.flow_op == FLOW_JCC && u.flag_ctl != FLG_NONE && u.ucond != UCOND_REP_CONT) ||
-                (is_only_st && (u.op != OP_MOV) && (u.op != OP_CALL_REL) && (u.op != OP_SETCC)) ||
-                (u.op == OP_BT || u.op == OP_BTS || u.op == OP_BTR || u.op == OP_BTC);
+                ((is_only_st || (u.mem_op == MEM_RMW)) && (u.op != OP_MOV) && (u.op != OP_CALL_REL) && (u.op != OP_SETCC)) ||
+                (u.op == OP_BT || u.op == OP_BTS || u.op == OP_BTR || u.op == OP_BTC) ||
+                (u.op == OP_CWD_CDQ) ||
+                (!u.eu_sel[1] && ((u.dst >= REG_T1 && u.dst <= REG_TMP_SEL) ||
+                                  (u.dst == REG_DESC_LO) || (u.dst == REG_DESC_HI)));
         end
     endfunction
 
     // =========================================================================
     // Current EX Uop Classification & Clean Registered Operand Cone
     // =========================================================================
-    wire [6:0] cur_bits_base = ex_bits_base_r;
     wire [3:0] cur_bytes     = ex_bytes_r;
     wire       cur_stack32   = segs[ZSEG_SS].flags[7];
 
@@ -2020,21 +2320,14 @@ module z486
     wire       cur_is_latch_wb   = ex_is_latch_wb_r;
     wire       cur_is_multi_ex   = ex_is_multi_ex_r;
 
-    // Zero-bubble direct x87 launch signals (1c register ESC / X87_COMMIT_POP in EX_RUN; 2c m32fp in EX_EXEC_CORE!)
-    wire [10:0] ex_fop_w         = (!ex_mar.pfx_0f && (ex_mar.opcode[7:3] == 5'b11011))
-                                 ? {ex_mar.opcode[2:0], ex_mar.modrm} : 11'd0;
-    assign x87_fast_reg_is_pop   = (ex_uop.imm15 == X87_COMMIT_POP);
-    assign x87_fast_reg_fire     = (ex_state == EX_RUN) && (ex_uop.op == OP_X87_DISPATCH) &&
-                                   (((ex_uop.imm15 == X87_CMD) && (ex_fop_w[7:6] == 2'b11) && x87_fast_reg_ready) ||
-                                    ((ex_uop.imm15 == X87_COMMIT_POP) && x87_fast_pop_ready));
-    assign x87_fast_m32_fire     = (ex_state == EX_EXEC_CORE) && (ex_uop.op == OP_X87_DISPATCH) &&
-                                   (ex_uop.imm15 == X87_CMD) && (ex_fop_w[7:6] != 2'b11) &&
-                                   ((ex_fop_w[10:8] == 3'd0) || ((ex_fop_w[10:8] == 3'd1) && (ex_fop_w[5:3] == 3'd0)) ||
-                                    (ex_fop_w[10:8] == 3'd2) || ((ex_fop_w[10:8] == 3'd3) && (ex_fop_w[5:3] == 3'd0))) &&
-                                   x87_fast_m32_ready;
+    // Zero-bubble direct x87 launch signals (pure-FF predecoded bits eliminate 4x 15-bit Equal57 comparators!)
+    assign x87_fast_reg_is_pop   = ex_x87_is_pop_r;
+    assign x87_fast_reg_fire     = (ex_state == EX_RUN) &&
+                                   ((ex_x87_is_cmd_reg_r && x87_fast_reg_ready) ||
+                                    (ex_x87_is_pop_r && x87_fast_pop_ready));
+    wire   x87_fast_fnstsw_fire  = (ex_state == EX_RUN) && ex_x87_is_fnstsw_r && x87_fast_fnstsw_ready;
+    assign x87_fast_m32_fire     = (ex_state == EX_EXEC_CORE) && ex_x87_is_m32_r && x87_fast_m32_ready;
     wire       cur_is_x87_prep_st = (ex_uop.op == OP_X87_DISPATCH) && (ex_uop.imm15 == X87_PREP_STORE);
-    wire [3:0] x87_prep_sb_w      = (ex_fop_w[10:8] == 3'd7 && (ex_fop_w[5:3] == 3'd2 || ex_fop_w[5:3] == 3'd3)) ? 4'd2 :
-                                    (ex_fop_w[10:8] == 3'd1 || (ex_fop_w[10:8] == 3'd3 && ex_fop_w[5:3] != 3'd7)) ? 4'd4 : 4'd8;
 
     // 1-Cycle Pure VIPT Load Classification (pre-registered at D2->EX / MSROM->EX!)
     wire       cur_is_pure_load = ex_is_pure_load_r;
@@ -2052,18 +2345,6 @@ module z486
     wire [31:0] cur_mem_lin = ex_mem_lin_r;
     wire        cur_adv_esi = ex_adv_esi_r;
     wire        cur_adv_edi = ex_adv_edi_r;
-
-    // Pure VIPT load 1-LUT-level formatter driven by pre-registered ex_load_fmt_r (gpr_cand handles byte/word writeback width!)
-    logic [31:0] vipt_pure_val_c;
-    always_comb begin
-        case (ex_load_fmt_r)
-            3'd1:    vipt_pure_val_c = {24'd0, ex_vipt_rdata[7:0]};
-            3'd2:    vipt_pure_val_c = {{24{ex_vipt_rdata[7]}}, ex_vipt_rdata[7:0]};
-            3'd3:    vipt_pure_val_c = {16'd0, ex_vipt_rdata[15:0]};
-            3'd4:    vipt_pure_val_c = {{16{ex_vipt_rdata[15]}}, ex_vipt_rdata[15:0]};
-            default: vipt_pure_val_c = ex_vipt_rdata;
-        endcase
-    end
 
     // Pure EX_AUTH_RD 2-LUT-level formatter (pure-FF mmu_auth_rdata64 -> direct retire skipping EX_EXEC_CORE!)
     logic [31:0] auth_pure_val_c;
@@ -2098,26 +2379,60 @@ module z486
                                                 : {{24{raw_rd[7]}}, raw_rd[7:0]};
                 MEM_LOAD_ZEXT16: fmt_mem_val_fn = {16'd0, raw_rd[15:0]};
                 MEM_LOAD_SEXT16: fmt_mem_val_fn = {{16{raw_rd[15]}}, raw_rd[15:0]};
+                MEM_POP:         fmt_mem_val_fn = (sz_v == 2'd1) ? {16'd0, raw_rd[15:0]} : raw_rd;
                 default:         fmt_mem_val_fn = raw_rd;
             endcase
         end
     endfunction
     wire [31:0] cur_mem_val = mem_val_r;
 
-    // Shared Next-EIP & Relative Branch Target (directly from FFs -> bypasses read_reg_fn!)
-    wire [31:0] cur_next_eip_raw = macro_eip + {28'd0, ex_mar.insn_len};
+    // Shared Next-EIP & Pre-Registered Relative Branch Target (cuts 2x 32b adders + 2x 32b comparators off E!)
+    wire [31:0] cur_next_eip_raw = ex_next_eip_raw_r;
     wire        cur_cs32_now     = segs[ZSEG_CS].flags[7] && !(pe && vm);
     wire [31:0] cur_next_eip     = (cur_cs32_now || (ex_sz_r == 2'd2))
                                  ? cur_next_eip_raw : {16'd0, cur_next_eip_raw[15:0]};
-    wire [31:0] rel_tgt_sum      = cur_next_eip + ex_mar.imm;
-    wire [31:0] rel_br_tgt       = (ex_sz_r == 2'd1) ? {16'd0, rel_tgt_sum[15:0]} : rel_tgt_sum;
-    wire        rel_br_fault     = (rel_br_tgt > cs_limit);
+    wire [31:0] rel_br_tgt       = ex_rel_tgt_r;
+    wire        rel_br_fault     = ex_rel_fault_r;
+
+    // Shared Post-Mux 1-LUT EX GPR Operand Bypass (`8:1` mux directly off physical `gpr[]` & lane-packed `pwh*`!)
+    (* keep *) wire [31:0] ga_rf_w = gpr[ex_sa_idx_r];
+    (* keep *) wire [31:0] gb_rf_w = gpr[ex_sb_idx_r];
+    wire [7:0] pwh0_b0_w = {pwh0_r[21], pwh0_r[18], pwh0_r[15], pwh0_r[12], pwh0_r[9],  pwh0_r[6], pwh0_r[3], pwh0_r[0]};
+    wire [7:0] pwh0_b1_w = {pwh0_r[22], pwh0_r[19], pwh0_r[16], pwh0_r[13], pwh0_r[10], pwh0_r[7], pwh0_r[4], pwh0_r[1]};
+    wire [7:0] pwh0_hi_w = {pwh0_r[23], pwh0_r[20], pwh0_r[17], pwh0_r[14], pwh0_r[11], pwh0_r[8], pwh0_r[5], pwh0_r[2]};
+    wire [7:0] pwh1_b0_w = {pwh1_r[21], pwh1_r[18], pwh1_r[15], pwh1_r[12], pwh1_r[9],  pwh1_r[6], pwh1_r[3], pwh1_r[0]};
+    wire [7:0] pwh1_b1_w = {pwh1_r[22], pwh1_r[19], pwh1_r[16], pwh1_r[13], pwh1_r[10], pwh1_r[7], pwh1_r[4], pwh1_r[1]};
+    wire [7:0] pwh1_hi_w = {pwh1_r[23], pwh1_r[20], pwh1_r[17], pwh1_r[14], pwh1_r[11], pwh1_r[8], pwh1_r[5], pwh1_r[2]};
+    logic [31:0] ga_byp_w, gb_byp_w;
+    always_comb begin
+        logic ha0_0, ha0_1, ha0_2, ha1_0, ha1_1, ha1_2;
+        logic hb0_0, hb0_1, hb0_2, hb1_0, hb1_1, hb1_2;
+        ha0_0 = pwh0_b0_w[ex_sa_idx_r];
+        ha0_1 = pwh0_b1_w[ex_sa_idx_r];
+        ha0_2 = pwh0_hi_w[ex_sa_idx_r];
+        ha1_0 = pwh1_b0_w[ex_sa_idx_r];
+        ha1_1 = pwh1_b1_w[ex_sa_idx_r];
+        ha1_2 = pwh1_hi_w[ex_sa_idx_r];
+        ga_byp_w[7:0]   = ha0_0 ? lw0_r[7:0]   : (ha1_0 ? lw1_r[7:0]   : ga_rf_w[7:0]);
+        ga_byp_w[15:8]  = ha0_1 ? lw0_r[15:8]  : (ha1_1 ? lw1_r[15:8]  : ga_rf_w[15:8]);
+        ga_byp_w[31:16] = ha0_2 ? lw0_r[31:16] : (ha1_2 ? lw1_r[31:16] : ga_rf_w[31:16]);
+
+        hb0_0 = pwh0_b0_w[ex_sb_idx_r];
+        hb0_1 = pwh0_b1_w[ex_sb_idx_r];
+        hb0_2 = pwh0_hi_w[ex_sb_idx_r];
+        hb1_0 = pwh1_b0_w[ex_sb_idx_r];
+        hb1_1 = pwh1_b1_w[ex_sb_idx_r];
+        hb1_2 = pwh1_hi_w[ex_sb_idx_r];
+        gb_byp_w[7:0]   = hb0_0 ? lw0_r[7:0]   : (hb1_0 ? lw1_r[7:0]   : gb_rf_w[7:0]);
+        gb_byp_w[15:8]  = hb0_1 ? lw0_r[15:8]  : (hb1_1 ? lw1_r[15:8]  : gb_rf_w[15:8]);
+        gb_byp_w[31:16] = hb0_2 ? lw0_r[31:16] : (hb1_2 ? lw1_r[31:16] : gb_rf_w[31:16]);
+    end
 
     // Flat Pre-Decoded Source Operand Read (3-bit ex_sa_sel_r & 2-bit ex_sb_sel_r -> cuts 6.3ns ex_uop.src_a cone!)
     logic [31:0] cur_src_a, cur_src_b;
     always_comb begin
         logic [31:0] ga_raw, ga_fmt, gb_raw, gb_fmt, el_b;
-        ga_raw = gpr[ex_sa_idx_r];
+        ga_raw = ga_byp_w;
         if (ex_sa_hi8_r)              ga_fmt = {24'd0, ga_raw[15:8]};
         else if (ex_sa_sz_r == 2'd0)  ga_fmt = {24'd0, ga_raw[7:0]};
         else if (ex_sa_sz_r == 2'd1)  ga_fmt = {16'd0, ga_raw[15:0]};
@@ -2145,7 +2460,7 @@ module z486
             default: cur_src_a = CR0 | 32'h0000_0010;
         endcase
 
-        gb_raw = gpr[ex_sb_idx_r];
+        gb_raw = gb_byp_w;
         if (ex_sb_hi8_r)              gb_fmt = {24'd0, gb_raw[15:8]};
         else if (ex_sz_r == 2'd0)     gb_fmt = {24'd0, gb_raw[7:0]};
         else if (ex_sz_r == 2'd1)     gb_fmt = {16'd0, gb_raw[15:0]};
@@ -2175,129 +2490,156 @@ module z486
         endcase
     end
 
-    wire [31:0] ecx_dec32_w   = gpr[1] - 32'd1;
-    wire [31:0] ecx_dec_asz_w = ex_mar.asz32 ? ecx_dec32_w : {gpr[1][31:16], ecx_dec32_w[15:0]};
-    wire [31:0] esp_sub_w     = gpr[4] - {28'd0, cur_bytes};
+    wire [31:0] ecx_dec32_w   = gm[1] - 32'd1;
+    wire [31:0] ecx_dec_asz_w = ex_mar.asz32 ? ecx_dec32_w : {gm[1][31:16], ecx_dec32_w[15:0]};
+    wire [31:0] esp_sub_w     = gm[4] - {28'd0, cur_bytes};
 
-    wire ex_mar_cc_true = eval_cc4_fn(EFLAGS, ex_mar.opcode[3:0]);
-    // Pure-FF 4-way target mux for OP_JMP_NEAR_ABS / OP_CALL_NEAR_ABS (cuts 16-way cur_src_a & segs[] off Family 7!)
-    wire [31:0] abs_br_raw   = ex_sa_gpr_r                     ? gpr[ex_sa_idx_r] :
-                               (ex_uop.src_a == REG_MEM_VAL)   ? mem_val_r        :
-                               (ex_uop.src_a == REG_MACRO_EIP) ? macro_eip        :
-                                                                 t[0];
+    wire ex_mar_cc_true = eval_cc4_fn(eflags_arch, ex_mar.opcode[3:0]);
+    // Pure-FF 4-way target mux for OP_JMP_NEAR_ABS / OP_CALL_NEAR_ABS (cuts 6-bit ex_uop.src_a & segs[] off Family 7!)
+    wire [31:0] abs_br_raw   = ex_sa_gpr_r  ? ga_byp_w  :
+                               ex_sa_mem_r  ? mem_val_r :
+                               ex_sa_meip_r ? macro_eip :
+                                              t[0];
     wire [31:0] abs_br_tgt   = (ex_sz_r == 2'd1) ? {16'd0, abs_br_raw[15:0]} : abs_br_raw;
     wire        abs_br_fault = (abs_br_tgt > cs_limit);
-    // Pure-FF RET target & limit check (OP_RET_NEAR runs in EX_EXEC_CORE from mem_val_r!)
-    wire [31:0] ret_br_tgt_w   = (ex_sz_r == 2'd1) ? {16'd0, mem_val_r[15:0]} : mem_val_r;
+    // Pure-FF RET target & limit check (mem_val_r[31:16] is pre-zeroed for 16b MEM_POP -> zero ex_sz_r[1] cone!)
+    wire [31:0] ret_br_tgt_w   = mem_val_r;
     wire        ret_br_fault_w = (ret_br_tgt_w > cs_limit);
 
-    // Dedicated 1-Cycle Fast 32-bit Register SHL/SHR/SAR/ROL/ROR/SHLD/SHRD Datapath
-    // Uses pre-registered 2-bit fsh_hi/lo selectors (`(* keep *)` prevents fill_lo -> fill_hi cross-chip chain!)
-    // and direct top-level gpr_cand bypass (zero ret_res mux!).
+    // Dedicated 1-Cycle Fast 8/16/32-bit Register SHL/SHR/SAR/ROL/ROR & 16/32-bit SHLD/SHRD Datapath
+    // Uses pre-registered 3-bit fsh_hi/lo selectors (`(* keep *)` prevents fill_lo -> fill_hi cross-chip chain!),
+    // lazy ZF/SF/PF via `fres_r`, and 1-fanout `lw0_r` staging!
     (* keep *) logic [31:0] fsh_hi_w, fsh_lo_w;
     logic [31:0] fast_sh_res_c, fast_sh_efl_c;
+    logic        fast_sh_upd_szp_c;
     always_comb begin
-        logic [31:0] gv, gb, res;
+        logic [31:0] wmask, val, s_in, rep32, sval32, res;
         logic [4:0]  cnt, rcnt;
         logic [64:0] funnel_in;
         logic [33:0] sh34;
-        logic        is_shxd, is_rot, is_right, is_sar, cf, of_f, zf, sf, pf;
+        logic        is_shxd, is_rot, is_right, is_sar, sbit, msb_res, msb1_res, cf, of_f;
 
-        gv       = gpr[ex_sa_idx_r];
-        gb       = gpr[ex_sb_idx_r];
+        wmask    = (ex_sz_r == 2'd0) ? 32'h0000_00FF : ((ex_sz_r == 2'd1) ? 32'h0000_FFFF : 32'hFFFF_FFFF);
+        val      = (ex_sa_hi8_r ? {24'd0, ga_byp_w[15:8]} : ga_byp_w) & wmask;
+        s_in     = gb_byp_w & wmask;
+        rep32    = (ex_sz_r == 2'd0) ? {4{val[7:0]}} : ((ex_sz_r == 2'd1) ? {2{val[15:0]}} : val);
+        sbit     = (ex_sz_r == 2'd0) ? val[7]        : ((ex_sz_r == 2'd1) ? val[15]        : val[31]);
+        sval32   = sbit ? (val | ~wmask) : val;
+
         is_shxd  = ex_fsh_shxd_r;
         is_rot   = ex_fsh_rot_r;
         is_right = ex_fsh_right_r;
         is_sar   = ex_fsh_sar_r;
-        cnt      = ex_fsh_use_cl_r ? gpr[1][4:0] : ex_fsh_imm_cnt_r;
+        cnt      = ex_fsh_use_cl_r ? gm[1][4:0] : ex_fsh_imm_cnt_r;
 
         case (ex_fsh_hi_sel_r)
-            2'd0:    fsh_hi_w = gv;
-            2'd1:    fsh_hi_w = gb;
-            2'd2:    fsh_hi_w = {32{gv[31]}};
+            3'd0:    fsh_hi_w = val;
+            3'd1:    fsh_hi_w = rep32;
+            3'd2:    fsh_hi_w = s_in;
+            3'd3:    fsh_hi_w = {32{sbit}};
             default: fsh_hi_w = 32'd0;
         endcase
         case (ex_fsh_lo_sel_r)
-            2'd0:    fsh_lo_w = gv;
-            2'd1:    fsh_lo_w = gb;
+            3'd0:    fsh_lo_w = val;
+            3'd1:    fsh_lo_w = rep32;
+            3'd2:    fsh_lo_w = sval32;
+            3'd3:    fsh_lo_w = (ex_sz_r == 2'd1) ? {s_in[15:0], s_in[15:0]} : s_in;
+            3'd4:    fsh_lo_w = (ex_sz_r == 2'd1) ? {s_in[15:0], val[15:0]}  : val;
             default: fsh_lo_w = 32'd0;
         endcase
         funnel_in = {fsh_hi_w, fsh_lo_w, 1'b0};
         rcnt      = is_right ? cnt : (5'd0 - cnt);
         sh34      = 34'(funnel_in >> rcnt);
 
-        res       = (cnt == 5'd0) ? gv : sh34[32:1];
-        cf        = is_rot ? (!is_right ? res[0] : res[31])
-                           : (!is_right ? sh34[33] : sh34[0]);
+        res      = ex_fsh_rc1_r ? (is_right ? ((ex_sz_r == 2'd0) ? {24'd0, EFLAGS[EFL_BIT_CF], val[7:1]}  :
+                                               (ex_sz_r == 2'd1) ? {16'd0, EFLAGS[EFL_BIT_CF], val[15:1]} :
+                                                                   {EFLAGS[EFL_BIT_CF], val[31:1]})
+                                            : ({val[30:0], EFLAGS[EFL_BIT_CF]} & wmask))
+                                : ((cnt == 5'd0) ? val : (sh34[32:1] & wmask));
+        msb_res  = (ex_sz_r == 2'd0) ? res[7] : ((ex_sz_r == 2'd1) ? res[15] : res[31]);
+        msb1_res = (ex_sz_r == 2'd0) ? res[6] : ((ex_sz_r == 2'd1) ? res[14] : res[30]);
+        if (ex_fsh_rc1_r) begin
+            cf = is_right ? val[0] : sbit;
+        end else if (is_rot) begin
+            cf = !is_right ? res[0] : msb_res;
+        end else if (!is_right) begin
+            cf = (ex_sz_r == 2'd0) ? sh34[9] : ((ex_sz_r == 2'd1) ? sh34[17] : sh34[33]);
+        end else begin
+            cf = sh34[0];
+        end
+
         if (cnt == 5'd1) begin
-            if (is_shxd)     of_f = gv[31] ^ res[31];
-            else if (is_rot) of_f = !is_right ? (res[31] ^ cf) : (res[31] ^ res[30]);
-            else             of_f = !is_right ? (res[31] ^ cf) : (is_sar ? 1'b0 : gv[31]);
+            if (is_shxd)     of_f = sbit ^ msb_res;
+            else if (is_rot) of_f = !is_right ? (msb_res ^ cf) : (msb_res ^ msb1_res);
+            else             of_f = !is_right ? (msb_res ^ cf) : (is_sar ? 1'b0 : sbit);
         end else begin
             of_f = EFLAGS[EFL_BIT_OF];
         end
 
-        zf = (res == 32'd0);
-        sf = res[31];
-        pf = ~(^res[7:0]);
-
-        fast_sh_res_c = res;
+        fast_sh_res_c     = res;
+        fast_sh_upd_szp_c = 1'b0;
         if (cnt == 5'd0 || (is_shxd && ex_uop.flag_ctl == FLG_NONE)) begin
-            fast_sh_efl_c = EFLAGS;
+            fast_sh_efl_c = eflags_arch;
         end else if (is_rot) begin
-            fast_sh_efl_c = (EFLAGS & ~32'h0000_0801) |
+            fast_sh_efl_c = (eflags_arch & ~32'h0000_0801) |
                             (cf   ? 32'h001 : 32'd0) |
                             (of_f ? 32'h800 : 32'd0);
         end else begin
-            fast_sh_efl_c = (EFLAGS & (is_shxd ? ~32'h0000_08C5 : ~32'h0000_08D5)) |
-                            (cf   ? 32'h001 : 32'd0) |
-                            (pf   ? 32'h004 : 32'd0) |
-                            (zf   ? 32'h040 : 32'd0) |
-                            (sf   ? 32'h080 : 32'd0) |
-                            (of_f ? 32'h800 : 32'd0);
+            fast_sh_upd_szp_c = 1'b1;
+            fast_sh_efl_c     = (eflags_arch & (is_shxd ? ~32'h0000_0801 : ~32'h0000_0811)) |
+                                (cf   ? 32'h001 : 32'd0) |
+                                (of_f ? 32'h800 : 32'd0);
         end
     end
 
     // Single Shared Combinational Core Datapath (BSF/BSR/BCD/CMPXCHG split to 2-cycle latch_* -> EX_PRI_WR!)
     logic [31:0] alu_res_c, alu_efl_c;
+    logic        alu_upd_szp_c;
     logic [31:0] bsf_res_c, bsf_efl_c;
     logic        bsf_sup_wb_c;
     logic [31:0] bcd_res_c, bcd_efl_c;
     logic [31:0] latch_res_c, latch_store_c, latch_efl_c;
-    logic        latch_sup_wb_c, latch_cmpxchg_eax_c;
+    logic        latch_sup_wb_c, latch_cmpxchg_eax_c, latch_upd_szp_c;
 
-    logic [31:0] core_res_c, core_store_c, core_efl_c, core_br_tgt_c, core_loop_ncnt_c;
-    logic        core_sup_wb_c, core_br_res_c, core_br_tk_c, core_br_ind_c;
-    logic        core_force_fl_c, core_hlt_next_c, core_do_fault_c, core_fast_fault_c;
+    logic [31:0] core_res_c, core_store_c, core_efl_c, core_br_tgt_c;
+    logic        core_sup_wb_c, core_upd_szp_c, core_br_res_c, core_br_tk_c, core_br_ind_c;
+    logic        core_force_fl_c, core_hlt_next_c, core_do_fault_c;
     logic [7:0]  core_fvec_c;
     logic        core_fherr_c;
-    logic [15:0] core_ferr_c;
-    logic        core_loop_we_ecx_c;
     logic        core_sti_inhibit_c;
 
     always_comb begin
-        logic [31:0] ea_v, bit_adj, cnt_v, tgt_v, wmask_v, ncr0, acc_v;
+        logic [31:0] ea_v, bit_adj, wmask_v, acc_v;
         logic [1:0]  iopl_v;
         logic [2:0]  cidx, sidx_rm;
         logic signed [31:0] idx_s, lo_s, hi_s;
+        bit_adj = 32'd0;
+        wmask_v = 32'd0;
+        iopl_v  = 2'd0;
+        cidx    = 3'd0;
+        sidx_rm = 3'd0;
+        idx_s   = 32'sd0;
+        lo_s    = 32'sd0;
+        hi_s    = 32'sd0;
 
-        acc_v = (ex_sz_r == 2'd0) ? {24'd0, gpr[0][7:0]} :
-                (ex_sz_r == 2'd1) ? {16'd0, gpr[0][15:0]} : gpr[0];
+        acc_v = (ex_sz_r == 2'd0) ? {24'd0, gm[0][7:0]} :
+                (ex_sz_r == 2'd1) ? {16'd0, gm[0][15:0]} : gm[0];
         // Single unified alu_core_fn instance driven by pre-registered ex_eff_op_r / ex_alu_is_sub_r / ex_alu_use_cf_r!
         alu_core_fn(
             ex_eff_op_r, ex_alu_is_sub_r, ex_alu_use_cf_r, ex_sz_r,
             ex_is_cmpxchg_r ? acc_v      : cur_src_a,
             ex_is_cmpxchg_r ? cur_src_a  : cur_src_b,
             ex_is_cmpxchg_r ? FLG_ARITH  : ex_uop.flag_ctl,
-            EFLAGS, alu_res_c, alu_efl_c
+            eflags_arch, alu_res_c, alu_efl_c, alu_upd_szp_c
         );
-        bsf_bsr_fn((ex_uop.op == OP_BSR), ex_sz_r, cur_src_a, EFLAGS, bsf_res_c, bsf_efl_c, bsf_sup_wb_c);
-        bcd_comb_fn(ex_uop.imm15, gpr[0], ex_mar.imm, EFLAGS, bcd_res_c, bcd_efl_c);
+        bsf_bsr_fn((ex_uop.op == OP_BSR), ex_sz_r, cur_src_a, eflags_arch, bsf_res_c, bsf_efl_c, bsf_sup_wb_c);
+        bcd_comb_fn(ex_uop.imm15, gm[0], ex_mar.imm, eflags_arch, bcd_res_c, bcd_efl_c);
 
         core_res_c            = 32'd0;
         core_store_c          = 32'd0;
-        core_efl_c            = EFLAGS;
+        core_efl_c            = eflags_arch;
         core_sup_wb_c         = 1'b0;
+        core_upd_szp_c        = 1'b0;
         core_br_res_c         = 1'b0;
         core_br_tk_c          = 1'b0;
         core_br_ind_c         = 1'b0;
@@ -2305,12 +2647,8 @@ module z486
         core_force_fl_c       = 1'b0;
         core_hlt_next_c       = halted;
         core_do_fault_c       = 1'b0;
-        core_fast_fault_c     = 1'b0;
         core_fvec_c           = 8'd0;
         core_fherr_c          = 1'b0;
-        core_ferr_c           = 16'd0;
-        core_loop_we_ecx_c    = 1'b0;
-        core_loop_ncnt_c      = 32'd0;
         core_sti_inhibit_c    = 1'b0;
 
         // Pre-registered EA from D2->EX / MSROM->EX (zero EX1 calc_ea_fn instance!)
@@ -2321,11 +2659,18 @@ module z486
             OP_AND, OP_SUB, OP_XOR, OP_CMP, OP_MAR_ALU, OP_TEST,
             OP_INC, OP_DEC, OP_NOT, OP_NEG,
             OP_MOVZX8, OP_MOVSX8, OP_MOVZX16, OP_MOVSX16,
-            OP_CBW_CWDE, OP_CWD_CDQ, OP_BSWAP, OP_XADD_ALU: begin
-                core_res_c    = alu_res_c;
-                core_efl_c    = alu_efl_c;
-                core_store_c  = (ex_uop.op == OP_MOV && ex_uop.mem_op == MEM_RMW &&
-                                 ex_uop.sec_op == SEC_XCHG_REG) ? cur_src_b : alu_res_c;
+            OP_CBW_CWDE, OP_BSWAP, OP_XADD_ALU: begin
+                core_res_c     = alu_res_c;
+                core_efl_c     = alu_efl_c;
+                core_upd_szp_c = alu_upd_szp_c;
+                core_store_c   = (ex_uop.op == OP_MOV && ex_uop.mem_op == MEM_RMW &&
+                                  ex_uop.sec_op == SEC_XCHG_REG) ? cur_src_b : alu_res_c;
+            end
+
+            OP_CWD_CDQ: begin
+                core_res_c   = (ex_sz_r == 2'd1) ? (cur_src_a[15] ? 32'h0000_FFFF : 32'd0)
+                                                 : (cur_src_a[31] ? 32'hFFFF_FFFF : 32'd0);
+                core_store_c = core_res_c;
             end
 
             OP_LEA, OP_EA_CALC: begin
@@ -2340,7 +2685,7 @@ module z486
                                          (ex_sz_r == 2'd1) ? 32'h0000_FFFF : 32'hFFFF_FFFF;
                 bt_idx                 = (ex_sz_r == 2'd1) ? {1'b0, cur_src_b[3:0]} : cur_src_b[4:0];
                 bt_mask                = 32'd1 << bt_idx;
-                core_efl_c             = EFLAGS;
+                core_efl_c             = eflags_arch;
                 core_efl_c[EFL_BIT_CF] = cur_src_a[bt_idx];
                 case (ex_uop.op)
                     OP_BTS:  core_res_c = (cur_src_a | bt_mask) & wmask_v;
@@ -2379,7 +2724,7 @@ module z486
                 core_sup_wb_c = 1'b1;
                 if (core_br_tk_c) begin
                     if (rel_br_fault) begin
-                        core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                        core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                     end else begin
                         core_br_tgt_c = rel_br_tgt;
                     end
@@ -2391,7 +2736,7 @@ module z486
                 core_br_tk_c  = 1'b1;
                 core_sup_wb_c = 1'b1;
                 if (rel_br_fault) begin
-                    core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                    core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                 end else begin
                     core_br_tgt_c = rel_br_tgt;
                 end
@@ -2413,7 +2758,7 @@ module z486
                 core_br_tk_c  = 1'b1;
                 core_store_c  = (ex_sz_r == 2'd1) ? {16'd0, cur_next_eip[15:0]} : cur_next_eip;
                 if (rel_br_fault) begin
-                    core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                    core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                 end else begin
                     core_br_tgt_c = rel_br_tgt;
                 end
@@ -2437,7 +2782,7 @@ module z486
                 core_sup_wb_c = 1'b1;
                 core_br_tgt_c = ret_br_tgt_w;
                 if (ret_br_fault_w) begin
-                    core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                    core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                 end
             end
 
@@ -2446,25 +2791,23 @@ module z486
             end
 
             OP_LOOP: begin
+                logic loop_nz_c;
                 core_br_res_c = 1'b1;
                 core_sup_wb_c = 1'b1;
-                cnt_v         = ex_mar.asz32 ? gpr[1] : {16'd0, gpr[1][15:0]};
-                if (ex_uop.imm15 == LOOP_JCXZ) begin
-                    core_br_tk_c = (cnt_v == 32'd0);
+                loop_nz_c     = !(ecx16_1_w && (!ex_mar.asz32 || ecxhi_z_w));
+                if (ex_uop.imm15[1:0] == LOOP_JCXZ[1:0]) begin
+                    core_br_tk_c = ecx16_z_w && (!ex_mar.asz32 || ecxhi_z_w);
                 end else begin
-                    core_loop_ncnt_c = ex_mar.asz32 ? ecx_dec32_w : {16'd0, ecx_dec32_w[15:0]};
-                    if (ex_uop.imm15 == LOOP_PLAIN)  core_br_tk_c = (core_loop_ncnt_c != 32'd0);
-                    else if (ex_uop.imm15 == LOOP_Z) core_br_tk_c = (core_loop_ncnt_c != 32'd0) && EFLAGS[EFL_BIT_ZF];
-                    else                             core_br_tk_c = (core_loop_ncnt_c != 32'd0) && !EFLAGS[EFL_BIT_ZF];
+                    if (ex_uop.imm15[1:0] == LOOP_PLAIN[1:0])  core_br_tk_c = loop_nz_c;
+                    else if (ex_uop.imm15[1:0] == LOOP_Z[1:0]) core_br_tk_c = loop_nz_c && eflags_arch[EFL_BIT_ZF];
+                    else                                       core_br_tk_c = loop_nz_c && !eflags_arch[EFL_BIT_ZF];
                     if (core_br_tk_c && rel_br_fault) begin
-                        core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
-                    end else begin
-                        core_loop_we_ecx_c = 1'b1;
+                        core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                     end
                 end
                 if (!core_do_fault_c && core_br_tk_c) begin
                     if (rel_br_fault) begin
-                        core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                        core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                     end else begin
                         core_br_tgt_c = rel_br_tgt;
                     end
@@ -2482,52 +2825,52 @@ module z486
                     FCTL_STD: core_efl_c[EFL_BIT_DF] = 1'b1;
                     FCTL_CLI: begin
                         if (pe && (vm ? (iopl_v < 2'd3) : (cpl > iopl_v))) begin
-                            core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                            core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                         end else begin
                             core_efl_c[EFL_BIT_IF] = 1'b0;
                         end
                     end
                     FCTL_STI: begin
                         if (pe && (vm ? (iopl_v < 2'd3) : (cpl > iopl_v))) begin
-                            core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                            core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                         end else begin
                             if (!EFLAGS[EFL_BIT_IF]) core_sti_inhibit_c = 1'b1;
                             core_efl_c[EFL_BIT_IF] = 1'b1;
                         end
                     end
                     FCTL_SAHF: begin
-                        core_efl_c = (EFLAGS & ~32'h0000_00D5) | ({24'd0, cur_src_a[15:8]} & 32'h0000_00D5) | EFL_FIXED;
+                        core_efl_c = (eflags_arch & ~32'h0000_00D5) | ({24'd0, cur_src_a[15:8]} & 32'h0000_00D5) | EFL_FIXED;
                     end
                     FCTL_LAHF: begin
                         core_sup_wb_c = 1'b0;
-                        core_res_c    = {16'd0, (EFLAGS[7:0] & 8'hD5) | 8'h02, cur_src_a[7:0]};
+                        core_res_c    = {16'd0, (eflags_arch[7:0] & 8'hD5) | 8'h02, cur_src_a[7:0]};
                     end
                     FCTL_PUSHF_BUILD: begin
                         if (vm && iopl_v < 2'd3) begin
-                            core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                            core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                         end else begin
                             core_sup_wb_c = 1'b0;
-                            core_res_c    = (EFLAGS & 32'h0004_7FD5) | EFL_FIXED;
+                            core_res_c    = (eflags_arch & 32'h0004_7FD5) | EFL_FIXED;
                             if (ex_sz_r == 2'd1) core_res_c = {16'd0, core_res_c[15:0]};
                             core_store_c  = core_res_c;
                         end
                     end
                     FCTL_POPF_COMMIT: begin
                         if (vm && iopl_v < 2'd3) begin
-                            core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                            core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                         end else begin
                             wmask_v = 32'h0000_4DD5;
                             if (ex_sz_r == 2'd2) wmask_v = wmask_v | 32'h0005_0000;
                             if (!pe || (cpl == 2'd0 && !vm)) wmask_v = wmask_v | 32'h0000_3000;
                             if (!pe || (vm ? (iopl_v == 2'd3) : (cpl <= iopl_v))) wmask_v = wmask_v | 32'h0000_0200;
                             if (ex_sz_r == 2'd1) wmask_v = wmask_v & 32'h0000_FFFF;
-                            core_efl_c = (EFLAGS & ~wmask_v) | (cur_src_a & wmask_v) | EFL_FIXED;
+                            core_efl_c = (eflags_arch & ~wmask_v) | (cur_src_a & wmask_v) | EFL_FIXED;
                         end
                     end
                     FCTL_IRET_COMMIT: begin
                         wmask_v    = (ex_sz_r == 2'd2) ? (EFL_486_MASK & ~32'h0002_0000) : 32'h0000_7FD5;
                         if (vm) wmask_v = wmask_v & ~32'h0000_3000;
-                        core_efl_c = (EFLAGS & ~wmask_v) | (cur_src_a & wmask_v) | EFL_FIXED;
+                        core_efl_c = (eflags_arch & ~wmask_v) | (cur_src_a & wmask_v) | EFL_FIXED;
                     end
                     default: ;
                 endcase
@@ -2558,13 +2901,13 @@ module z486
                         if (cidx == 3'd0)      core_res_c = CR0 | 32'h0000_0010;
                         else if (cidx == 3'd2) core_res_c = CR2;
                         else if (cidx == 3'd3) core_res_c = CR3;
-                        else begin core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd6; end
+                        else begin core_do_fault_c = 1'b1; core_fvec_c = 8'd6; end
                     end
                     SYS_MOV_TO_CR: begin
                         core_sup_wb_c = 1'b1;
                         if (cidx == 3'd0) begin
                             if (cur_src_a[31] && !cur_src_a[0]) begin
-                                core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                                core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                             end else begin
                                 core_force_fl_c = 1'b1;
                             end
@@ -2573,7 +2916,7 @@ module z486
                         end else if (cidx == 3'd3) begin
                             core_force_fl_c = 1'b1;
                         end else begin
-                            core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd6;
+                            core_do_fault_c = 1'b1; core_fvec_c = 8'd6;
                         end
                     end
                     SYS_MOV_FROM_DR: begin
@@ -2585,12 +2928,12 @@ module z486
                     end
                     SYS_MOV_TO_DR: core_sup_wb_c = 1'b1;
                     SYS_MOV_FROM_TR: begin
-                        if (cidx < 3'd3) begin core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd6; end
+                        if (cidx < 3'd3) begin core_do_fault_c = 1'b1; core_fvec_c = 8'd6; end
                         else core_res_c = 32'd0;
                     end
                     SYS_MOV_TO_TR: begin
                         core_sup_wb_c = 1'b1;
-                        if (cidx < 3'd3) begin core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd6; end
+                        if (cidx < 3'd3) begin core_do_fault_c = 1'b1; core_fvec_c = 8'd6; end
                     end
                     SYS_LMSW:   begin core_sup_wb_c = 1'b1; core_force_fl_c = 1'b1; end
                     SYS_CLTS:   core_sup_wb_c = 1'b1;
@@ -2605,9 +2948,9 @@ module z486
             OP_EVENT_OP: begin
                 core_sup_wb_c = 1'b1;
                 if (ex_uop.imm15 == EVT_RAISE_UD) begin
-                    core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd6;
+                    core_do_fault_c = 1'b1; core_fvec_c = 8'd6;
                 end else if (ex_uop.imm15 == EVT_RAISE_GP0) begin
-                    core_do_fault_c = 1'b1; core_fast_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
+                    core_do_fault_c = 1'b1; core_fvec_c = 8'd13; core_fherr_c = 1'b1;
                 end
             end
 
@@ -2617,19 +2960,30 @@ module z486
 
     // Shallow 4:1 fast-result & fast-store muxes (100% decoupled from OP_SYS/OP_DTBL/OP_FLAGS/OP_BT_EA/imm15!)
     wire [31:0] core_fast_res_c =
+        cur_is_pure_load                                 ? mem_val_r :
         (ex_uop.op == OP_LEA || ex_uop.op == OP_EA_CALC) ? cur_mem_off :
         (ex_uop.op == OP_SETCC)                          ? {31'd0, ex_mar_cc_true} :
-        (ex_uop.op == OP_LEAVE)                          ? mem_val_r :
                                                            alu_res_c;
 
     wire [31:0] core_eff_store_c =
         (ex_uop.op == OP_MOV)      ? ((ex_uop.mem_op == MEM_RMW && ex_uop.sec_op == SEC_XCHG_REG) ? cur_src_b : cur_src_a) :
-        (ex_uop.op == OP_CALL_REL) ? ((ex_sz_r == 2'd1) ? {16'd0, cur_next_eip[15:0]} : cur_next_eip) :
+        (ex_uop.op == OP_CALL_REL || ex_uop.op == OP_CALL_NEAR_ABS) ? ((ex_sz_r == 2'd1) ? {16'd0, cur_next_eip[15:0]} : cur_next_eip) :
         (ex_uop.op == OP_SETCC)    ? {31'd0, ex_mar_cc_true} :
                                      alu_res_c;
 
+    // ALU-free fast-store data (all ALU/RMW stores latch into pri_store_r via EX_PRI_WR -> cuts 6 logic levels off dcache w_data_r!)
+    wire [31:0] fast_non_alu_wdata_c =
+        (ex_uop.op == OP_CALL_REL) ? ((ex_sz_r == 2'd1) ? {16'd0, cur_next_eip[15:0]} : cur_next_eip) :
+        (ex_uop.op == OP_SETCC)    ? {31'd0, ex_mar_cc_true} :
+        ((ex_uop.mem_op == MEM_RMW) && (ex_uop.sec_op == SEC_XCHG_REG)) ? cur_src_b :
+                                     cur_src_a;
+
     always_comb begin
-        logic eq_l;
+        logic eq_l, cx_sf_l, cx_pf_l;
+        eq_l            = 1'b0;
+        cx_sf_l         = 1'b0;
+        cx_pf_l         = 1'b0;
+        latch_upd_szp_c = 1'b0;
         if (ex_uop.op == OP_BSF || ex_uop.op == OP_BSR) begin
             latch_res_c         = bsf_res_c;
             latch_store_c       = bsf_res_c;
@@ -2637,8 +2991,19 @@ module z486
             latch_sup_wb_c      = bsf_sup_wb_c;
             latch_cmpxchg_eax_c = 1'b0;
         end else if (ex_uop.op == OP_CMPXCHG_STEP) begin
-            eq_l                = alu_efl_c[EFL_BIT_ZF];
-            latch_efl_c         = alu_efl_c;
+            // Direct parallel equality compare (cuts 32b alu_core_fn carry chain + op mux off pri_store_r/pri_res_r/EFLAGS!)
+            logic [31:0] cx_acc_w, cx_src_w;
+            cx_acc_w            = (ex_sz_r == 2'd0) ? {24'd0, gm[0][7:0]}      :
+                                  (ex_sz_r == 2'd1) ? {16'd0, gm[0][15:0]}     : gm[0];
+            cx_src_w            = (ex_sz_r == 2'd0) ? {24'd0, cur_src_a[7:0]}  :
+                                  (ex_sz_r == 2'd1) ? {16'd0, cur_src_a[15:0]} : cur_src_a;
+            eq_l                = (cx_acc_w == cx_src_w);
+            cx_sf_l             = (ex_sz_r == 2'd0) ? alu_res_c[7] : ((ex_sz_r == 2'd1) ? alu_res_c[15] : alu_res_c[31]);
+            cx_pf_l             = ~(^alu_res_c[7:0]);
+            latch_efl_c         = (alu_efl_c & ~32'h0000_00C4) |
+                                  (eq_l    ? 32'h40 : 32'd0) |
+                                  (cx_sf_l ? 32'h80 : 32'd0) |
+                                  (cx_pf_l ? 32'h04 : 32'd0);
             latch_cmpxchg_eax_c = !eq_l;
             if (ex_uop.mem_op == MEM_RMW) begin
                 latch_res_c    = cur_src_a;
@@ -2661,6 +3026,7 @@ module z486
             latch_efl_c         = core_efl_c;
             latch_sup_wb_c      = core_sup_wb_c;
             latch_cmpxchg_eax_c = 1'b0;
+            latch_upd_szp_c     = core_upd_szp_c;
         end
     end
 
@@ -2681,12 +3047,11 @@ module z486
 
     // Secondary store linear address (SEC_PUSH / SEC_ST_EDI)
     wire [31:0] sec_push_off = cur_stack32 ? esp_sub_w : {16'd0, esp_sub_w[15:0]};
-    wire [31:0] sec_edi_off  = ex_mar.asz32 ? gpr[7] : {16'd0, gpr[7][15:0]};
+    wire [31:0] sec_edi_off  = ex_mar.asz32 ? gm[7] : {16'd0, gm[7][15:0]};
     wire [2:0]  sec_seg      = (ex_uop.sec_op == SEC_PUSH) ? ZSEG_SS : ZSEG_ES;
     wire [31:0] sec_off      = (ex_uop.sec_op == SEC_PUSH) ? sec_push_off : sec_edi_off;
     wire [31:0] sec_base     = (ex_uop.sec_op == SEC_PUSH) ? segs[ZSEG_SS].base : segs[ZSEG_ES].base;
     wire [31:0] sec_lin      = sec_base + sec_off;
-    wire [31:0] sec_wdata    = pri_store_r;
 
     // X87 pre-memory check wiring
     wire x87_need_pre      = (ex_state == EX_RUN) && (ex_uop.eu_sel == EU_X87);
@@ -2697,47 +3062,104 @@ module z486
     wire x87_pre_pass      = !x87_need_pre ||
                              (x87_pre_ready && !x87_pre_fault && !x87_pre_irq_abort && !x87_pre_noop_skip);
 
-    // Direct 1-cycle fast-store eligibility in EX_RUN and EX_EXEC_CORE
-    // (Only registered rel_br_fault / V86-IOPL can fault on 1-cycle stores; zero cur_src_a / core_do_fault_c path!)
-    wire ex_run_st_fault = (ex_uop.op == OP_CALL_REL && rel_br_fault) ||
-                           (ex_uop.op == OP_FLAGS_CTL && ex_uop.imm15 == FCTL_PUSHF_BUILD &&
-                            vm && (EFLAGS[13:12] < 2'd3));
+    // Direct 1-cycle fast-store & fast-branch signals (decoupled from OP_LOOP/OP_SYS/OP_FLAGS/cur_src_a!)
+    wire ex_run_st_fault = (ex_uop.op == OP_CALL_REL) && rel_br_fault;
+    wire fast_br_res_c   = (ex_uop.op == OP_JCC_REL) || (ex_uop.op == OP_JMP_REL) ||
+                           (ex_uop.op == OP_CALL_REL) || (ex_uop.op == OP_RET_NEAR);
+    wire fast_br_tk_c    = (ex_uop.op == OP_JCC_REL) ? ex_mar_cc_true :
+                           ((ex_uop.op == OP_JMP_REL) || (ex_uop.op == OP_CALL_REL) || (ex_uop.op == OP_RET_NEAR));
+    wire fast_br_ind_c   = (ex_uop.op == OP_RET_NEAR);
+    wire [31:0] fast_br_tgt_c = (ex_uop.op == OP_RET_NEAR) ? ret_br_tgt_w : rel_br_tgt;
+    wire [2:0] fast_rm_sidx_c = (ex_uop.dst >= REG_ES && ex_uop.dst <= REG_GS)
+                              ? 3'(ex_uop.dst - REG_ES) : ex_mar.sreg_idx;
+    wire fast_force_fl_c = (ex_uop.op == OP_SEG_LOAD_RM) && !vm && (fast_rm_sidx_c == ZSEG_CS);
+    // OP_RET_NEAR is latched via EX_PRI_WR whenever !cs_limit_max_r -> cuts 4.9ns LessThan1 off ret_fire/gpr/EFLAGS!
+    wire fast_gp_fault_c = (((ex_uop.op == OP_JCC_REL) && ex_mar_cc_true) ||
+                            (ex_uop.op == OP_JMP_REL) || (ex_uop.op == OP_CALL_REL)) && rel_br_fault;
     wire ex_run_fast_st  = (ex_state == EX_RUN) && cur_is_only_st && !cur_is_multi_ex && !cur_is_latch_wb && !ex_run_st_fault;
     wire ex_core_fast_st = (ex_state == EX_EXEC_CORE) && cur_is_store_mem && !cur_is_multi_ex && !cur_is_latch_wb;
 
-    // VIPT Fast-Path Load & Store Request Mux
-    // Address, segment & write-direction inputs depend STRICTLY on registered state (never on core_do_fault_c!)
+    wire m_is_rmw_w      = (m_r.uop.mem_op == MEM_RMW);
+    wire m_is_store_w    = (m_r.uop.mem_op == MEM_STORE) || m_is_rmw_w ||
+                           (m_r.uop.mem_op == MEM_PUSH)  || (m_r.uop.mem_op == MEM_STORE_SYS);
+    wire m_is_sys_mem_w  = (m_r.uop.mem_op == MEM_LOAD_SYS) || (m_r.uop.mem_op == MEM_STORE_SYS);
+    wire m_uses_vipt_w   = m_r.dec.is_load_mem || m_is_store_w || m_r.dec.is_x87_prep_st;
+
+    wire cur_uses_vipt      = cur_is_load_mem || cur_is_store_mem || ex_is_x87_prep_st_r;
+    wire e_vipt_ok          = e_from_m_r || e_leg_probed_r;
+    wire ex_pri_fast_st     = (ex_state == EX_PRI_WR) && cur_is_store_mem && !pri_fault_r;
+    wire ex_sec_fast_st     = (ex_state == EX_SEC_WR);
+    wire e_needs_vipt_probe = !e_vipt_ok &&
+                              ((ex_state == EX_SEC_WR) ||
+                               (cur_uses_vipt && ((ex_state == EX_RUN) ||
+                                                  (ex_state == EX_EXEC_CORE) ||
+                                                  (ex_state == EX_PRI_WR))));
+    // Pipelined 1.0c/iter REP MOVS: while EX_SEC_WR commits ES:[EDI_k] on Write Port B,
+    // the idle VIPT Read Port 0 resolves DS:[ESI_{k+1}] using pre-translated rep_ds_pfn_r (zero u_tlb / rep_no_overlap on VIPT mux!).
+    wire        rep_pipe_active   = rep_pipe_r;
+    wire [31:0] rep_ds_next_lin   = {rep_ds_lin_hi_r, rep_ds_next_lin_lo_r[11:0]};
+    wire        rep_ds_same_page  = rep_ds_valid_r && !dr7_any_en_r &&
+                                    !rep_ds_next_off_lo_r[12] && !rep_ds_next_lin_lo_r[12] &&
+                                    (rep_ds_next_off_lo_r[11:3] != 9'h1FF);
+    wire [7:0]  rep_ds_blk        = rep_ds_next_lin_lo_r[11:4];
+    wire [7:0]  rep_es_blk        = ex_mem_lin_r[11:4];
+    wire        rep_no_overlap    = (rep_ds_pfn_r != rep_es_pfn_r) ||
+                                    ((rep_ds_blk != rep_es_blk) &&
+                                     (rep_ds_blk != (rep_es_blk + 8'd1)) &&
+                                     (rep_es_blk != (rep_ds_blk + 8'd1)));
+    wire        rep_pipe_vipt_en  = rep_pipe_active && rep_ds_same_page && rep_no_overlap;
+    assign vipt_owner_is_m     = m_first_cyc_r;
+    assign vipt_active_w       = vipt_owner_is_m ? m_uses_vipt_w : (e_needs_vipt_probe || rep_pipe_r);
+    assign e_pre_st_req_w      = e_vipt_ok && !e_seg_fault_r &&
+                                 (ex_run_fast_st || ex_core_fast_st || ex_pri_fast_st || ex_sec_fast_st);
+    // Use pure-FF !x87_need_pre (severs -4.96ns x87 -> ctl_settled -> mmu -> prefetch cross-chip path!)
+    assign e_pre_rd_miss_req_w = e_vipt_ok && (ex_state == EX_RUN) && cur_is_load_mem &&
+                                 !e_ld_ok_r && !e_seg_fault_r && !x87_need_pre;
+
+    // VIPT Fast-Path Load & Store Request Mux (strictly steered by 1-bit FFs vipt_owner_is_m / rep_pipe_r!)
     always_comb begin
         ex_vipt_load_req   = 1'b0;
-        ex_vipt_store_req  = 1'b0;
-        ex_vipt_is_rmw     = 1'b0;
-        ex_vipt_rd_miss_ok = !x87_need_pre || (!x87_pre_noop_skip && !x87_pre_fault && !x87_pre_irq_abort && x87_pre_ready);
-        ex_vipt_is_wr     = (ex_state == EX_SEC_WR) || cur_is_store_mem ||
-                            ((ex_state == EX_RUN) && ex_is_x87_prep_st_r);
-        ex_vipt_sup       = cur_is_sys_mem;
-        ex_vipt_seg_lin   = cur_seg_lin;
-        ex_vipt_seg       = ex_vipt_seg_r;
-        ex_vipt_off       = cur_mem_off;
-        ex_vipt_lin_w     = cur_mem_lin;
-        ex_vipt_bytes     = ex_vipt_bytes_r;
-        ex_vipt_wdata     = core_eff_store_c;
+        vipt_match_in_w    = vipt_owner_is_m ? m_vipt_match_r :
+                             rep_pipe_r      ? ex_vipt_match_r :
+                                               (ex_vipt_match_r && (ex_state != EX_SEC_WR));
+        vipt_ssel_hi_in_w  = vipt_owner_is_m ? m_r.vipt_ssel_hi  : ex_vipt_ssel_hi_r;
+        vipt_sflags_in_w   = vipt_owner_is_m ? m_r.vipt_sflags   : ex_vipt_sflags_r;
+        vipt_slim_raw_in_w = vipt_owner_is_m ? m_r.vipt_slim_raw : ex_vipt_slim_raw_r;
 
-        if (ex_state == EX_PRI_WR) begin
-            ex_vipt_store_req = cur_is_store_mem && !pri_fault_r;
-            ex_vipt_wdata     = pri_store_r;
-        end else if (ex_state == EX_SEC_WR) begin
-            // ex_mem_off_r & ex_mem_lin_r are pre-latched on transition into EX_SEC_WR (zero sec_lin adder on VIPT/SMC!)
-            ex_vipt_store_req = 1'b1;
-            ex_vipt_sup       = 1'b0;
-            ex_vipt_seg_lin   = 1'b0;
-            ex_vipt_wdata     = sec_wdata;
-        end else if (ex_state == EX_RUN && (cur_is_load_mem || cur_is_rmw)) begin
-            // Speculative read-only VIPT probe is side-effect-free (decouples x87_pre_pass from ex_vipt_hit / can_accept_d2!)
-            ex_vipt_load_req  = 1'b1;
-            ex_vipt_is_rmw    = cur_is_rmw;
+        if (vipt_owner_is_m) begin
+            ex_vipt_load_req = m_r.dec.is_load_mem || m_is_rmw_w;
+            ex_vipt_is_wr    = m_is_store_w || m_r.dec.is_x87_prep_st;
+            ex_vipt_sup      = m_is_sys_mem_w;
+            ex_vipt_seg_lin  = m_r.dec.seg_lin;
+            ex_vipt_seg      = m_r.dec.eff_seg;
+            ex_vipt_off      = m_r.mem_off;
+            ex_vipt_lin_w    = m_r.mem_lin;
+            ex_vipt_bytes    = m_r.vipt_bytes;
+        end else if (rep_pipe_r) begin
+            ex_vipt_load_req = 1'b1;
+            ex_vipt_is_wr    = 1'b0;
+            ex_vipt_sup      = 1'b0;
+            ex_vipt_seg_lin  = 1'b1;
+            ex_vipt_seg      = ex_vipt_seg_r;
+            ex_vipt_off      = cur_mem_off;
+            ex_vipt_lin_w    = rep_ds_next_lin;
+            ex_vipt_bytes    = ex_vipt_bytes_r;
         end else begin
-            ex_vipt_store_req = ex_run_fast_st || ex_core_fast_st;
+            ex_vipt_is_wr   = (ex_state == EX_SEC_WR) || cur_is_store_mem ||
+                              ((ex_state == EX_RUN) && ex_is_x87_prep_st_r);
+            ex_vipt_sup     = (ex_state == EX_SEC_WR) ? 1'b0 : cur_is_sys_mem;
+            ex_vipt_seg_lin = (ex_state == EX_SEC_WR) ? 1'b0 : cur_seg_lin;
+            ex_vipt_seg     = ex_vipt_seg_r;
+            ex_vipt_off     = cur_mem_off;
+            ex_vipt_lin_w   = cur_mem_lin;
+            ex_vipt_bytes   = ex_vipt_bytes_r;
+
+            if (!e_vipt_ok && (ex_state == EX_RUN) && (cur_is_load_mem || cur_is_rmw)) begin
+                ex_vipt_load_req = 1'b1;
+            end
         end
+        // Compute end_off in Stage M/E directly off registered mem_off & vipt_bytes (cuts 3rd adder & 66 FFs from AG!)
+        vipt_end_off_in_w = {1'b0, ex_vipt_off} + {29'd0, (ex_vipt_bytes - 4'd1)};
     end
 
     // Shared Authoritative MMU Port Mux (PM > X87 > EX)
@@ -2781,7 +3203,7 @@ module z486
     assign eu2_src_a  = cur_src_a;
     assign eu2_src_b  = cur_src_b;
     assign eu2_t1_in  = (ex_uop.op == OP_SHLD || ex_uop.op == OP_SHRD)
-                      ? (ex_mar.opcode[0] ? gpr[1] : ex_mar.imm) : t[1];
+                      ? (ex_mar.opcode[0] ? gm[1] : ex_mar.imm) : t[1];
 
     reg        x87_start_r, x87_wait_r, x87_prep_probe_ok_r;
     reg [31:0] side_sa_r, side_sb_r;
@@ -2807,35 +3229,48 @@ module z486
     assign pm_irq_vec     = pm_ivec_r;
 
     // Frontend Flush, BTB Update, SMC Snoop, TLB & Debug Clear Registers
-    reg        ex_flush_v_r, ex_flush_wd_r;
+    reg        ex_flush_v_r, ex_flush_wd_r, ex_flush_rsb_keep_r;
+    reg [1:0]  ex_flush_rsb_sp_r;
+    reg [2:0]  ex_flush_rsb_cnt_r;
     reg [31:0] ex_flush_eip_r;
-    reg        ex_br_v_r, ex_br_tk_r, ex_br_ind_r;
+    reg        ex_br_v_r, ex_br_tk_r, ex_br_ind_r, ex_br_cond_r;
     reg [1:0]  ex_br_ctr_r;
+    reg [11:0] ex_br_pht_idx_r;
     reg [31:0] ex_br_eip_r, ex_br_tgt_r;
     reg        tlb_fa_r, tlb_ip_r;
     reg [31:0] tlb_ip_lin_r;
     reg        dbg_dclr_r;
 
-    wire fast_st_commit_now = ex_vipt_store_req && !ex_vipt_seg_fault && ex_vipt_hit;
-    wire auth_st_commit_now = (ex_state == EX_SEC_WAIT) && mmu_auth_done && !mmu_auth_fault;
-    wire x87_st_commit_now  = (ex_state == EX_X87_WAIT) && xmem_req && !xmem_probe_w && xmem_wr &&
-                              mmu_auth_done && !mmu_auth_fault;
+    wire e_pre_st_commit_now = e_pre_st_req_w && e_pre_st_hit_w;
+    wire fast_st_commit_now  = e_pre_st_commit_now;
+    wire auth_st_commit_now  = (ex_state == EX_SEC_WAIT) && mmu_auth_done && !mmu_auth_fault;
+    wire x87_st_commit_now   = (ex_state == EX_X87_WAIT) && xmem_req && !xmem_probe_w && xmem_wr &&
+                               mmu_auth_done && !mmu_auth_fault;
 
     assign ex_flush_valid      = ex_flush_v_r;
     assign ex_flush_eip        = ex_flush_eip_r;
     assign ex_flush_wait_drain = ex_flush_wd_r;
+    assign ex_flush_rsb_keep   = ex_flush_rsb_keep_r;
+    assign ex_flush_rsb_sp     = ex_flush_rsb_sp_r;
+    assign ex_flush_rsb_cnt    = ex_flush_rsb_cnt_r;
     assign ex_br_valid         = ex_br_v_r;
     assign ex_br_eip           = ex_br_eip_r;
     assign ex_br_taken         = ex_br_tk_r;
     assign ex_br_is_ind        = ex_br_ind_r;
+    assign ex_br_is_cond       = ex_br_cond_r;
     assign ex_br_tgt           = ex_br_tgt_r;
     assign ex_br_old_ctr       = ex_br_ctr_r;
+    assign ex_br_pht_idx       = ex_br_pht_idx_r;
     assign smc_wr_valid        = fast_st_commit_now || auth_st_commit_now || x87_st_commit_now;
-    assign smc_wr_lin          = (auth_st_commit_now || x87_st_commit_now) ? mmu_auth_lin : ex_vipt_lin_w;
-    assign smc_wr_bytes        = x87_st_commit_now  ? xmem_bytes :
-                                 auth_st_commit_now ? ex_auth_bytes_r : ex_vipt_bytes;
+    // Pure-FF state select keeps xmem_probe_w / mmu_auth_done off smc_wr_lin -> prefetch -> m_first_cyc_r!
+    assign smc_wr_lin          = ((ex_state == EX_SEC_WAIT) || (ex_state == EX_X87_WAIT))
+                                 ? mmu_auth_lin : cur_mem_lin;
     assign ex_store_page_valid_w = cur_is_store_mem || (ex_state == EX_SEC_WR) || (ex_state == EX_SEC_WAIT);
-    wire   smc_active_now      = smc_pending_r || smc_hit;
+    wire [26:0] smc_meip_blk_d = smc_wr_lin[31:5] - ex_cs_meip_blk_r;
+    wire        smc_hit_all    = smc_hit || (smc_wr_valid && (smc_meip_blk_d[26:1] == 26'd0));
+    wire [26:0] ex_meip_blk_d  = ex_mem_lin_r[31:5] - ex_cs_meip_blk_r;
+    wire        smc_meip_guard = ex_store_page_valid_w && (ex_meip_blk_d[26:1] == 26'd0);
+    wire        smc_active_now = smc_pending_r || smc_hit_all;
     assign tlb_flush_all       = tlb_fa_r || pm_tlb_flush;
     assign tlb_invlpg_valid    = tlb_ip_r;
     assign tlb_invlpg_lin      = tlb_ip_lin_r;
@@ -2853,50 +3288,66 @@ module z486
     // Single-Cone Retire Arbitrator, Dual-Port MSROM Lookahead & 0-AGI D2 Handoff
     // =========================================================================
     reg [31:0] pri_efl_r;
+    reg        pri_upd_szp_r;
     reg        pri_br_ind_r;
     reg        pri_force_flush_r;
     reg        pri_halted_next_r;
     reg        pri_cmpxchg_eax_r;
 
+    wire        pri_zf_w    = (ex_sz_r == 2'd0) ? (pri_res_r[7:0]  == 8'd0)  :
+                              (ex_sz_r == 2'd1) ? (pri_res_r[15:0] == 16'd0) :
+                                                  (pri_res_r       == 32'd0);
+    wire        pri_sf_w    = (ex_sz_r == 2'd0) ? pri_res_r[7]  :
+                              (ex_sz_r == 2'd1) ? pri_res_r[15] : pri_res_r[31];
+    wire        pri_pf_w    = ~(^pri_res_r[7:0]);
+    wire [31:0] pri_efl_eff = pri_upd_szp_r
+                            ? ((pri_efl_r & ~32'h0000_00C4) |
+                               (pri_zf_w ? 32'h0000_0040 : 32'd0) |
+                               (pri_sf_w ? 32'h0000_0080 : 32'd0) |
+                               (pri_pf_w ? 32'h0000_0004 : 32'd0))
+                            : pri_efl_r;
+
     // Fast EU0 pointer preview: keep RET imm16 (`SEC_ESP_ADD_IMM`) off `cand_ptr_gpr[4]` (RET never chains!)
     wire use_raw_gpr = (ex_state == EX_IDLE) || (ex_state == EX_MSROM_LAT) || (ex_state == EX_MSROM_ADDR);
-    logic [31:0] fast_ptr_gpr [0:7];
-    logic [31:0] cand_ptr_gpr [0:7];
+    wire e_run_pure_ld_ret = (ex_state == EX_RUN) && ex_is_pure_load_r && e_vipt_ok && !e_seg_fault_r && e_ld_ok_r;
+    wire e_ea_fwd_active   = ex_is_lea_r ? (ex_state == EX_RUN)
+                                         : ((ex_state == EX_EXEC_CORE) || e_run_pure_ld_ret);
+    wire [31:0] e_ea_fwd_val_w = ex_is_lea_r ? ex_mem_off_r : mem_val_r;
+
+    logic [31:0] fast_ptr_esp, fast_ptr_esi, fast_ptr_edi;
     logic [31:0] fast_ptr_tmpa;
-    wire  [31:0] ss_base_plus_sp_w = segs[ZSEG_SS].base + gpr[4];
-    logic signed [5:0] cand_sp_delta_w;
+    wire  [31:0] ss_base_plus_sp_w = segs[ZSEG_SS].base + gm[4];
+    logic signed [5:0] e_sp_delta_w, cand_sp_delta_w;
     always_comb begin
         logic [31:0] st_d, add_b, sp_n, t_st;
-        for (int i = 0; i < 8; i++) begin
-            fast_ptr_gpr[i] = gpr[i];
-            cand_ptr_gpr[i] = gpr[i];
-        end
-        fast_ptr_tmpa   = tmpa;
-        cand_sp_delta_w = 6'sd0;
+        add_b         = 32'd0;
+        sp_n          = 32'd0;
+        t_st          = 32'd0;
+        fast_ptr_esp  = gm[4];
+        fast_ptr_esi  = gm[6];
+        fast_ptr_edi  = gm[7];
+        fast_ptr_tmpa = tmpa;
+        e_sp_delta_w  = use_raw_gpr ? 6'sd0 : ex_sp_delta_r;
         st_d = EFLAGS[EFL_BIT_DF] ? (32'd0 - {28'd0, cur_bytes}) : {28'd0, cur_bytes};
 
         if (!use_raw_gpr) begin
             if (ex_uop.sec_op == SEC_PUSH || ex_uop.mem_op == MEM_PUSH) begin
                 sp_n = esp_sub_w;
-                fast_ptr_gpr[4] = cur_stack32 ? sp_n : {gpr[4][31:16], sp_n[15:0]};
-                cand_sp_delta_w = -$signed({2'b00, cur_bytes});
+                fast_ptr_esp = cur_stack32 ? sp_n : {gm[4][31:16], sp_n[15:0]};
             end else if (ex_uop.mem_op == MEM_POP) begin
-                add_b   = {28'd0, cur_bytes} + ((ex_uop.sec_op == SEC_ESP_ADD_IMM) ? {16'd0, ex_mar.imm[15:0]} : 32'd0);
-                sp_n    = gpr[4] + add_b;
-                fast_ptr_gpr[4] = cur_stack32 ? sp_n : {gpr[4][31:16], sp_n[15:0]};
-                cand_sp_delta_w = $signed({2'b00, cur_bytes});
+                add_b = {28'd0, cur_bytes} + ((ex_uop.sec_op == SEC_ESP_ADD_IMM) ? {16'd0, ex_mar.imm[15:0]} : 32'd0);
+                sp_n  = gm[4] + add_b;
+                fast_ptr_esp = cur_stack32 ? sp_n : {gm[4][31:16], sp_n[15:0]};
             end else if (ex_uop.op == OP_LEAVE) begin
-                sp_n = (cur_stack32 ? gpr[5] : {16'd0, gpr[5][15:0]}) + {28'd0, cur_bytes};
-                fast_ptr_gpr[4] = cur_stack32 ? sp_n : {gpr[4][31:16], sp_n[15:0]};
+                sp_n = (cur_stack32 ? gm[5] : {16'd0, gm[5][15:0]}) + {28'd0, cur_bytes};
+                fast_ptr_esp = cur_stack32 ? sp_n : {gm[4][31:16], sp_n[15:0]};
             end
 
             if (ex_adv_esi_r) begin
-                fast_ptr_gpr[6] = ex_mar.asz32 ? (gpr[6] + st_d) : {gpr[6][31:16], gpr[6][15:0] + st_d[15:0]};
-                cand_ptr_gpr[6] = fast_ptr_gpr[6];
+                fast_ptr_esi = ex_mar.asz32 ? (gm[6] + st_d) : {gm[6][31:16], gm[6][15:0] + st_d[15:0]};
             end
             if (ex_adv_edi_r || ex_uop.sec_op == SEC_ST_EDI) begin
-                fast_ptr_gpr[7] = ex_mar.asz32 ? (gpr[7] + st_d) : {gpr[7][31:16], gpr[7][15:0] + st_d[15:0]};
-                cand_ptr_gpr[7] = fast_ptr_gpr[7];
+                fast_ptr_edi = ex_mar.asz32 ? (gm[7] + st_d) : {gm[7][31:16], gm[7][15:0] + st_d[15:0]};
             end
 
             if (ex_uop.sec_op == SEC_TMPA_STEP) begin
@@ -2906,19 +3357,20 @@ module z486
                 else                              fast_ptr_tmpa = ex_mar.asz32 ? t_st : {16'd0, t_st[15:0]};
             end
         end
+        cand_sp_delta_w = e_sp_delta_w + ((!use_ms_cand_r && m_valid_r) ? m_r.sp_delta : 6'sd0);
     end
 
     // AAM flags helper
     logic [31:0] aam_efl_c;
     always_comb begin
-        aam_efl_c = EFLAGS & ~32'h0000_08D5;
+        aam_efl_c = eflags_arch & ~32'h0000_08D5;
         if (aam_rem[7])      aam_efl_c[EFL_BIT_SF] = 1'b1;
         if (aam_rem == 8'd0) aam_efl_c[EFL_BIT_ZF] = 1'b1;
         if (~(^aam_rem))     aam_efl_c[EFL_BIT_PF] = 1'b1;
     end
 
     logic        ret_fire;
-    logic        ret_apply_core_se;
+    logic        ret_upd_szp;
     logic [31:0] ret_res;
     logic        ret_sup_wb;
     logic [31:0] ret_efl;
@@ -2933,19 +3385,19 @@ module z486
     logic        ret_cmpxchg_eax;
 
     always_comb begin
-        ret_fire          = 1'b0;
-        ret_apply_core_se = 1'b0;
+        ret_fire        = 1'b0;
+        ret_upd_szp     = 1'b0;
         ret_res           = core_fast_res_c;
         ret_sup_wb        = core_sup_wb_c;
         ret_efl           = core_efl_c;
-        ret_br_res        = core_br_res_c;
-        ret_br_tk         = core_br_tk_c;
-        ret_br_tgt        = core_br_tgt_c;
-        ret_br_ind        = core_br_ind_c;
+        ret_br_res        = fast_br_res_c;
+        ret_br_tk         = fast_br_tk_c;
+        ret_br_tgt        = fast_br_tgt_c;
+        ret_br_ind        = fast_br_ind_c;
         ret_sec_push      = 1'b0;
         ret_sec_edi       = 1'b0;
-        ret_force_fl      = core_force_fl_c;
-        ret_hlt_next      = core_hlt_next_c;
+        ret_force_fl      = fast_force_fl_c;
+        ret_hlt_next      = halted;
         ret_cmpxchg_eax   = 1'b0;
 
         case (ex_state)
@@ -2953,7 +3405,18 @@ module z486
                 if (x87_fast_reg_fire) begin
                     ret_fire     = 1'b1;
                     ret_sup_wb   = 1'b1;
-                    ret_efl      = EFLAGS;
+                    ret_efl      = eflags_arch;
+                    ret_br_res   = 1'b0;
+                    ret_br_tk    = 1'b0;
+                    ret_br_tgt   = 32'd0;
+                    ret_br_ind   = 1'b0;
+                    ret_force_fl = 1'b0;
+                    ret_hlt_next = halted;
+                end else if (x87_fast_fnstsw_fire) begin
+                    ret_fire     = 1'b1;
+                    ret_sup_wb   = 1'b0;
+                    ret_res      = {16'd0, x87_fast_status_word};
+                    ret_efl      = eflags_arch;
                     ret_br_res   = 1'b0;
                     ret_br_tk    = 1'b0;
                     ret_br_tgt   = 32'd0;
@@ -2964,6 +3427,7 @@ module z486
                     ret_fire     = 1'b1;
                     ret_sup_wb   = 1'b0;
                     ret_efl      = fast_sh_efl_c;
+                    ret_upd_szp  = fast_sh_upd_szp_c;
                     ret_br_res   = 1'b0;
                     ret_br_tk    = 1'b0;
                     ret_br_tgt   = 32'd0;
@@ -2973,29 +3437,26 @@ module z486
                 end else begin
                     if (cur_is_load_mem) begin
                         ret_sup_wb   = 1'b0;
-                        ret_efl      = EFLAGS;
+                        ret_efl      = eflags_arch;
                         ret_br_res   = 1'b0;
                         ret_br_tk    = 1'b0;
                         ret_br_tgt   = 32'd0;
                         ret_br_ind   = 1'b0;
                         ret_force_fl = 1'b0;
                         ret_hlt_next = halted;
+                        if (e_run_pure_ld_ret) ret_fire = 1'b1;
                     end
                     if (!x87_need_pre) begin
-                        if (cur_is_load_mem) begin
-                            if (!ex_vipt_seg_fault && ex_vipt_hit && cur_is_pure_load) begin
-                                ret_fire = 1'b1;
-                            end
-                        end else if (!cur_is_rmw && !cur_is_probe_w && !cur_is_io_mem && !cur_is_multi_ex &&
-                                     !cur_is_latch_wb && !core_fast_fault_c) begin
+                        if (!cur_is_load_mem && !cur_is_rmw && !cur_is_probe_w && !cur_is_io_mem &&
+                            !cur_is_multi_ex && !cur_is_latch_wb && !fast_gp_fault_c) begin
                             if (cur_is_only_st) begin
-                                if (!ex_vipt_seg_fault && ex_vipt_hit && !ex_has_sec_wr_r) begin
-                                    ret_fire          = 1'b1;
-                                    ret_apply_core_se = 1'b1;
+                                if (e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w && !ex_has_sec_wr_r) begin
+                                    ret_fire    = 1'b1;
+                                    ret_upd_szp = core_upd_szp_c;
                                 end
                             end else if (!ex_has_sec_wr_r) begin
-                                ret_fire          = 1'b1;
-                                ret_apply_core_se = 1'b1;
+                                ret_fire    = 1'b1;
+                                ret_upd_szp = core_upd_szp_c;
                             end
                         end
                     end
@@ -3005,7 +3466,7 @@ module z486
             EX_AUTH_RD: begin
                 ret_res      = auth_pure_val_c;
                 ret_sup_wb   = 1'b0;
-                ret_efl      = EFLAGS;
+                ret_efl      = eflags_arch;
                 ret_br_res   = 1'b0;
                 ret_br_tk    = 1'b0;
                 ret_br_tgt   = 32'd0;
@@ -3019,22 +3480,32 @@ module z486
                 if (x87_fast_m32_fire) begin
                     ret_fire     = 1'b1;
                     ret_sup_wb   = 1'b1;
-                    ret_efl      = EFLAGS;
+                    ret_efl      = eflags_arch;
                     ret_br_res   = 1'b0;
                     ret_br_tk    = 1'b0;
                     ret_br_tgt   = 32'd0;
                     ret_br_ind   = 1'b0;
                     ret_force_fl = 1'b0;
                     ret_hlt_next = halted;
-                end else if (!cur_is_multi_ex && !cur_is_latch_wb && !core_fast_fault_c) begin
+                end else if (cur_is_pure_load) begin
+                    ret_fire     = 1'b1;
+                    ret_sup_wb   = 1'b0;
+                    ret_efl      = eflags_arch;
+                    ret_br_res   = 1'b0;
+                    ret_br_tk    = 1'b0;
+                    ret_br_tgt   = 32'd0;
+                    ret_br_ind   = 1'b0;
+                    ret_force_fl = 1'b0;
+                    ret_hlt_next = halted;
+                end else if (!cur_is_multi_ex && !cur_is_latch_wb && !fast_gp_fault_c) begin
                     if (cur_is_store_mem) begin
-                        if (!ex_vipt_seg_fault && ex_vipt_hit && !ex_has_sec_wr_r) begin
-                            ret_fire          = 1'b1;
-                            ret_apply_core_se = 1'b1;
+                        if (e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w && !ex_has_sec_wr_r) begin
+                            ret_fire    = 1'b1;
+                            ret_upd_szp = core_upd_szp_c;
                         end
                     end else if (!ex_has_sec_wr_r) begin
-                        ret_fire          = 1'b1;
-                        ret_apply_core_se = 1'b1;
+                        ret_fire    = 1'b1;
+                        ret_upd_szp = core_upd_szp_c;
                     end
                 end
             end
@@ -3055,7 +3526,7 @@ module z486
             EX_SIDE_WAIT: begin
                 ret_res      = eu2_res;
                 ret_sup_wb   = 1'b0;
-                ret_efl      = eu2_eflags_we ? eu2_eflags_out : EFLAGS;
+                ret_efl      = eu2_eflags_we ? eu2_eflags_out : eflags_arch;
                 ret_br_res   = 1'b0;
                 ret_br_tk    = 1'b0;
                 ret_br_tgt   = 32'd0;
@@ -3068,7 +3539,7 @@ module z486
             EX_X87_WAIT: begin
                 ret_res      = x87_res;
                 ret_sup_wb   = (ex_uop.op == OP_SYS_OP);
-                ret_efl      = EFLAGS;
+                ret_efl      = eflags_arch;
                 ret_br_res   = 1'b0;
                 ret_br_tk    = 1'b0;
                 ret_br_tgt   = 32'd0;
@@ -3083,7 +3554,8 @@ module z486
             EX_PRI_WR, EX_SEC_WR, EX_SEC_WAIT: begin
                 ret_res         = pri_res_r;
                 ret_sup_wb      = pri_sup_wb_r;
-                ret_efl         = pri_efl_r;
+                ret_efl         = ((ex_state == EX_SEC_WR) || ((ex_state == EX_SEC_WAIT) && ex_sec_is_second_r))
+                                ? eflags_arch : pri_efl_eff;
                 ret_br_res      = pri_br_res_r;
                 ret_br_tk       = pri_br_taken_r;
                 ret_br_tgt      = pri_br_tgt_r;
@@ -3092,14 +3564,14 @@ module z486
                 ret_hlt_next    = pri_halted_next_r;
                 ret_cmpxchg_eax = pri_cmpxchg_eax_r;
                 if (ex_state == EX_PRI_WR) begin
-                    if (!pri_fault_r && (!cur_is_store_mem || (!ex_vipt_seg_fault && ex_vipt_hit)) &&
+                    if (!pri_fault_r && (!cur_is_store_mem || (e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w)) &&
                         !ex_has_sec_wr_r) begin
                         ret_fire = 1'b1;
                     end
                 end else if (ex_state == EX_SEC_WR) begin
                     ret_sec_push = (ex_uop.sec_op == SEC_PUSH);
                     ret_sec_edi  = (ex_uop.sec_op == SEC_ST_EDI);
-                    if (!ex_vipt_seg_fault && ex_vipt_hit) ret_fire = 1'b1;
+                    if (e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w) ret_fire = 1'b1;
                 end else begin
                     ret_sec_push = (ex_sec_is_second_r && ex_uop.sec_op == SEC_PUSH);
                     ret_sec_edi  = (ex_sec_is_second_r && ex_uop.sec_op == SEC_ST_EDI);
@@ -3113,7 +3585,7 @@ module z486
             EX_PM_WAIT: begin
                 ret_res      = pm_res;
                 ret_sup_wb   = pm_sup_wb;
-                ret_efl      = pm_wb_efl_we ? pm_wb_efl : EFLAGS;
+                ret_efl      = pm_wb_efl_we ? pm_wb_efl : eflags_arch;
                 ret_br_res   = pm_branched;
                 ret_br_tk    = pm_branched;
                 ret_br_tgt   = pm_wb_eip_we ? pm_wb_eip : EIP;
@@ -3128,7 +3600,7 @@ module z486
             EX_WBINVD_DRN: begin
                 ret_res      = 32'd0;
                 ret_sup_wb   = 1'b1;
-                ret_efl      = EFLAGS;
+                ret_efl      = eflags_arch;
                 ret_br_res   = 1'b0;
                 ret_br_tk    = 1'b0;
                 ret_br_tgt   = 32'd0;
@@ -3143,67 +3615,79 @@ module z486
     end
 
     // Fast, Timing-Decoupled FLOW_JCC Evaluator (independent of ret_fire / check_segment_access / ret_res!)
-    wire        jcc_dec_ecx = (ex_uop.sec_op == SEC_DEC_ECX) ||
-                              ((ex_uop.sec_op == SEC_ST_EDI) && rep_active) ||
-                              ((ex_uop.op == OP_DEC) && (ex_uop.dst == REG_ECX));
-    wire [31:0] jcc_ecx     = jcc_dec_ecx ? ecx_dec_asz_w : gpr[1];
-    wire [31:0] jcc_t0      = (ex_state == EX_X87_WAIT) ? (x87_t0_we ? x87_t0_out : t[0]) :
-                              ((ex_uop.op == OP_SUB) && (ex_uop.dst == REG_T0)) ? (t[0] - 32'd1) : t[0];
-    wire [31:0] jcc_efl     = (ex_state == EX_PM_WAIT) ? (pm_wb_efl_we ? pm_wb_efl : EFLAGS) :
-                              ((ex_state == EX_PRI_WR) || (ex_state == EX_SEC_WR) || (ex_state == EX_SEC_WAIT)) ? pri_efl_r :
-                              EFLAGS;
-    wire        jcc_palt    = (ex_state == EX_PM_WAIT && pm_wb_prot_we) ? pm_wb_palt  : prot_alt;
-    wire        jcc_palt2   = (ex_state == EX_PM_WAIT && pm_wb_prot_we) ? pm_wb_palt2 : prot_alt2;
-    wire        jcc_irq_ev  = (!single_step && ((intr && jcc_efl[EFL_BIT_IF]) || (nmi_pend_now && !nmi_blocked))) ||
-                              dbg_data_trap_hit;
+    wire        jcc_dec_ecx  = (ex_uop.sec_op == SEC_DEC_ECX) ||
+                               ((ex_uop.sec_op == SEC_ST_EDI) && rep_active) ||
+                               ((ex_uop.op == OP_DEC) && (ex_uop.dst == REG_ECX));
+    wire        jcc_ecx_zero = (jcc_dec_ecx ? ecx16_1_w : ecx16_z_w) && (!ex_mar.asz32 || ecxhi_z_w);
+    wire [31:0] jcc_t0       = (ex_state == EX_X87_WAIT) ? (x87_t0_we ? x87_t0_out : t[0]) :
+                               ((ex_uop.op == OP_SUB) && (ex_uop.dst == REG_T0)) ? (t[0] - 32'd1) : t[0];
+    wire [31:0] jcc_efl      = (ex_state == EX_PM_WAIT) ? (pm_wb_efl_we ? pm_wb_efl : eflags_arch) :
+                               ((ex_state == EX_PRI_WR) || ((ex_state == EX_SEC_WAIT) && !ex_sec_is_second_r)) ? pri_efl_eff :
+                               eflags_arch;
+    wire        jcc_palt     = (ex_state == EX_PM_WAIT && pm_wb_prot_we) ? pm_wb_palt  : prot_alt;
+    wire        jcc_palt2    = (ex_state == EX_PM_WAIT && pm_wb_prot_we) ? pm_wb_palt2 : prot_alt2;
+    wire        jcc_irq_ev   = (!single_step && ((intr && jcc_efl[EFL_BIT_IF]) || (nmi_pend_now && !nmi_blocked))) ||
+                               dbg_data_trap_hit;
     wire        ret_jcc_taken = eval_ucond_fn(ex_uop.ucond, jcc_efl, pe, pe && jcc_efl[EFL_BIT_VM], cpl,
-                                              ex_mar, segs[ZSEG_SS].flags[7], jcc_ecx, jcc_t0,
+                                              ex_mar, segs[ZSEG_SS].flags[7], jcc_ecx_zero, jcc_t0,
                                               jcc_palt, jcc_palt2, jcc_irq_ev);
 
-    // Non-memory core retire strobe (decouples segs[0..7], CR0..3, DR0..7, GDTR, IDTR from ex_vipt_seg_fault & ex_vipt_hit!)
+    // Non-memory core retire strobe (includes EX_PRI_WR for latched OP_SYS_OP / FCTL_STI; decoupled from VIPT/fast_gp!)
     wire ret_fire_nomem =
-        ((ex_state == EX_RUN && !x87_need_pre && !cur_is_load_mem && !cur_is_rmw &&
-          !cur_is_probe_w && !cur_is_io_mem && !cur_is_only_st) ||
-         (ex_state == EX_EXEC_CORE && !cur_is_store_mem)) &&
-        !cur_is_multi_ex && !cur_is_latch_wb && !core_fast_fault_c &&
+        ((((ex_state == EX_RUN && !x87_need_pre && !cur_is_load_mem && !cur_is_rmw &&
+            !cur_is_probe_w && !cur_is_io_mem && !cur_is_only_st) ||
+           (ex_state == EX_EXEC_CORE && !cur_is_store_mem)) &&
+          !cur_is_multi_ex && !cur_is_latch_wb && !fast_gp_fault_c) ||
+         ((ex_state == EX_PRI_WR) && !pri_fault_r && !cur_is_store_mem)) &&
         !ex_has_sec_wr_r;
 
-    // Unified Single-Cone GPR Writeback & Post-Retire Calculations
-    // (gpr_cand is 100% decoupled from ret_fire / ex_vipt_hit; ret_fire drives FF CE gpr_we[i]!)
-    logic [31:0] gpr_cand [0:7];
-    logic        gpr_we   [0:7];
+    // 1-Fanout Delayed GPR Staging (`lw0_r` / `lw1_r` + 24b `pwh0_r` / `pwh1_r`) & Post-Retire Calculations
+    // Eliminates 8x32b `gpr_cand` writeback fanout out of `ret_res`, `fast_sh_res_c`, and `vipt_pure_val_c`!
+    wire [31:0] lw0_raw_c =
+        ((ex_state == EX_RUN) && cur_is_fast_shift) ? fast_sh_res_c : ret_res;
+    wire [31:0] lw0_next_c  = (ex_wb_sz_r == 2'd0) ? {16'd0, lw0_raw_c[7:0], lw0_raw_c[7:0]} : lw0_raw_c;
+    wire [31:0] fres_next_c = (ex_state == EX_PRI_WR) ? pri_res_r :
+                              (((ex_state == EX_RUN) && cur_is_fast_shift) ? fast_sh_res_c : alu_res_c);
+
+    logic [31:0] lw1_next_c;
+    logic [23:0] pwh0_next_c, pwh1_next_c;
+    logic        pm_gpr_mod  [0:7];
+    logic [31:0] pm_gpr_val_c[0:7];
+    logic        ptr_mod     [0:7];
+    logic [31:0] ptr_val_c   [0:7];
     logic [31:0] ret_efl_final, ret_final_eip;
     logic [10:0] ret_next_uip, ret_next_call_uip;
     logic        ret_need_fl, ret_take_tf, ret_take_db;
 
     always_comb begin
-        logic        cs32, mispred, is_b8, is_b16;
+        logic        cs32, mispred, is_b8, is_b16, pm_ovr, ret_tgt_eq_pred_c;
         logic        sec_wb_v, sec_is_gpr, sec_hi8;
-        logic [2:0]  sec_gidx;
+        logic [2:0]  sec_gidx, sec_lane_m;
         logic [5:0]  sec_wb_rc;
         logic [31:0] sec_wb_val, seq_eip;
-        logic        pm_gpr_mod  [0:7];
-        logic        ret_gpr_mod [0:7];
+        logic [23:0] pwh0_cand, pwh1_raw, pwh1_cand;
+        sec_lane_m = 3'd0;
 
         for (int i = 0; i < 8; i++) begin
-            gpr_cand[i]    = gpr[i];
-            pm_gpr_mod[i]  = 1'b0;
-            ret_gpr_mod[i] = 1'b0;
+            pm_gpr_mod[i]   = 1'b0;
+            pm_gpr_val_c[i] = gm[i];
+            ptr_mod[i]      = 1'b0;
+            ptr_val_c[i]    = gm[i];
         end
 
         if (ex_state == EX_PM_WAIT) begin
             if (pm_wb_rollback_ptrs) begin
-                gpr_cand[4]   = esp0;
-                pm_gpr_mod[4] = 1'b1;
+                pm_gpr_val_c[4] = esp0;
+                pm_gpr_mod[4]   = 1'b1;
                 if (!rep_active) begin
-                    gpr_cand[6] = esi0; pm_gpr_mod[6] = 1'b1;
-                    gpr_cand[7] = edi0; pm_gpr_mod[7] = 1'b1;
-                    gpr_cand[1] = ecx0; pm_gpr_mod[1] = 1'b1;
+                    pm_gpr_val_c[6] = esi0; pm_gpr_mod[6] = 1'b1;
+                    pm_gpr_val_c[7] = edi0; pm_gpr_mod[7] = 1'b1;
+                    pm_gpr_val_c[1] = ecx0; pm_gpr_mod[1] = 1'b1;
                 end
             end
             if (pm_wb_gpr_we) begin
-                gpr_cand[pm_wb_gpr_idx]   = pm_wb_gpr_val;
-                pm_gpr_mod[pm_wb_gpr_idx] = 1'b1;
+                pm_gpr_val_c[pm_wb_gpr_idx] = pm_wb_gpr_val;
+                pm_gpr_mod[pm_wb_gpr_idx]   = 1'b1;
             end
         end
 
@@ -3225,63 +3709,57 @@ module z486
                 sec_wb_rc  = ex_uop.src_a;
                 sec_wb_val = cur_src_b;
             end
+        end else if ((ex_state == EX_SIDE_WAIT) && eu2_done && !eu2_div_fault && eu2_t0_we &&
+                     (ex_uop.op == OP_MUL || ex_uop.op == OP_IMUL) && (ex_uop.dst == REG_EAX) && (ex_uop.imm15 == 15'd0)) begin
+            sec_wb_v   = 1'b1;
+            sec_wb_rc  = REG_EDX;
+            sec_wb_val = eu2_t0_out;
         end
         decode_reg_dst_fn(sec_wb_rc, is_b8, ex_mar, sec_is_gpr, sec_gidx, sec_hi8);
+        lw1_next_c = is_b8 ? {16'd0, sec_wb_val[7:0], sec_wb_val[7:0]} : sec_wb_val;
 
-        if (!(ex_state == EX_PM_WAIT && (pm_wb_rollback_ptrs || pm_wb_gpr_we))) begin
-            if (((ex_state == EX_RUN || ex_state == EX_EXEC_CORE) && core_loop_we_ecx_c) ||
+        pm_ovr    = (ex_state == EX_PM_WAIT) && (pm_wb_rollback_ptrs || pm_wb_gpr_we);
+        pwh0_cand = 24'd0;
+        pwh1_raw  = 24'd0;
+        if (!pm_ovr) begin
+            if (((ex_state == EX_PRI_WR) && (ex_uop.op == OP_LOOP) && (ex_uop.imm15[1:0] != LOOP_JCXZ[1:0])) ||
                 ex_uop.sec_op == SEC_DEC_ECX || (ex_uop.sec_op == SEC_ST_EDI && rep_active)) begin
-                gpr_cand[1]    = ecx_dec_asz_w;
-                ret_gpr_mod[1] = 1'b1;
+                ptr_val_c[1] = ecx_dec_asz_w;
+                ptr_mod[1]   = 1'b1;
             end
             if (ret_sec_push || ex_uop.mem_op == MEM_PUSH ||
                 ex_uop.mem_op == MEM_POP || ex_uop.op == OP_LEAVE) begin
-                gpr_cand[4]    = fast_ptr_gpr[4];
-                ret_gpr_mod[4] = 1'b1;
+                ptr_val_c[4] = fast_ptr_esp;
+                ptr_mod[4]   = 1'b1;
             end
             if (cur_adv_esi) begin
-                gpr_cand[6]    = fast_ptr_gpr[6];
-                ret_gpr_mod[6] = 1'b1;
+                ptr_val_c[6] = fast_ptr_esi;
+                ptr_mod[6]   = 1'b1;
             end
             if (cur_adv_edi || ret_sec_edi) begin
-                gpr_cand[7]    = fast_ptr_gpr[7];
-                ret_gpr_mod[7] = 1'b1;
+                ptr_val_c[7] = fast_ptr_edi;
+                ptr_mod[7]   = 1'b1;
+            end
+
+            if ((ex_state == EX_RUN) && cur_is_fast_shift) begin
+                pwh0_cand = ex_dst_pwh0_r;
+            end else if ((ex_state == EX_RUN) && cur_is_load_mem) begin
+                pwh0_cand = cur_is_pure_load ? ex_dst_pwh0_r : 24'd0;
+            end else if (!ret_sup_wb) begin
+                pwh0_cand = ex_dst_pwh0_r;
             end
 
             if (sec_wb_v && sec_is_gpr) begin
-                if (sec_hi8)     gpr_cand[sec_gidx][15:8] = sec_wb_val[7:0];
-                else if (is_b8)  gpr_cand[sec_gidx][7:0]  = sec_wb_val[7:0];
-                else if (is_b16) gpr_cand[sec_gidx][15:0] = sec_wb_val[15:0];
-                else             gpr_cand[sec_gidx]       = sec_wb_val;
-                ret_gpr_mod[sec_gidx] = 1'b1;
-            end
-            // Direct pure-FF-selected primary, fast-shift, and VIPT pure-load GPR writebacks!
-            for (int i = 0; i < 8; i++) begin
-                if (!((ex_state == EX_RUN) && (cur_is_load_mem || cur_is_fast_shift)) &&
-                    !ret_sup_wb && ex_pri_wb_gmask_r[i]) begin
-                    if (ex_dst_hi8_r) gpr_cand[i][15:8] = ret_res[7:0];
-                    else if (is_b8)   gpr_cand[i][7:0]  = ret_res[7:0];
-                    else if (is_b16)  gpr_cand[i][15:0] = ret_res[15:0];
-                    else              gpr_cand[i]       = ret_res;
-                    ret_gpr_mod[i] = 1'b1;
-                end
-                if ((ex_state == EX_RUN) && ex_fsh_gmask_r[i]) begin
-                    gpr_cand[i]    = fast_sh_res_c;
-                    ret_gpr_mod[i] = 1'b1;
-                end
-                if ((ex_state == EX_RUN) && ex_pure_load_gmask_r[i]) begin
-                    if (ex_dst_hi8_r)          gpr_cand[i][15:8] = vipt_pure_val_c[7:0];
-                    else if (ex_sz_r == 2'd0)  gpr_cand[i][7:0]  = vipt_pure_val_c[7:0];
-                    else if (ex_sz_r == 2'd1)  gpr_cand[i][15:0] = vipt_pure_val_c[15:0];
-                    else                       gpr_cand[i]       = vipt_pure_val_c;
-                    ret_gpr_mod[i] = 1'b1;
+                sec_lane_m = sec_hi8 ? 3'b010 : (is_b8 ? 3'b001 : (is_b16 ? 3'b011 : 3'b111));
+                for (int j = 0; j < 8; j++) begin
+                    if (sec_gidx == j[2:0]) pwh1_raw[3*j +: 3] = sec_lane_m;
                 end
             end
         end
-
-        for (int i = 0; i < 8; i++) begin
-            gpr_we[i]   = pm_gpr_mod[i] || (ret_fire && ret_gpr_mod[i]);
-        end
+        // Primary lw0 overrides secondary lw1 on overlapping lanes (e.g. XADD EAX, EAX -> 2*EAX wins!)
+        pwh1_cand   = pwh1_raw & ~pwh0_cand;
+        pwh0_next_c = ret_fire ? pwh0_cand : 24'd0;
+        pwh1_next_c = ret_fire ? pwh1_cand : 24'd0;
 
         cs32          = segs[ZSEG_CS].flags[7] && !(pe && ret_efl[EFL_BIT_VM]);
         ret_efl_final = ret_efl | EFL_FIXED;
@@ -3298,57 +3776,80 @@ module z486
         seq_eip       = cs32 ? cur_next_eip_raw : {16'd0, cur_next_eip_raw[15:0]};
         ret_final_eip = ret_br_tk ? ret_br_tgt : (branched_this_insn ? EIP : seq_eip);
 
-        mispred     = ret_br_res ? ((ret_br_tk != ex_pred_taken) || (ret_br_tk && (ret_br_tgt != ex_pred_tgt)))
-                                 : ex_pred_taken;
+        // Pre-registered branch-target equality for relative/PRI branches; OP_RET_NEAR compares pure FF mem_val_r == ex_pred_tgt
+        ret_tgt_eq_pred_c = ((ex_state == EX_RUN) || (ex_state == EX_EXEC_CORE))
+                          ? ((ex_uop.op == OP_RET_NEAR) ? (ret_br_tgt_w == ex_pred_tgt) : ex_rel_pred_eq_r)
+                          : pri_br_tgt_eq_r;
+        mispred = ret_br_res ? ((ret_br_tk != ex_pred_taken) || (ret_br_tk && !ret_tgt_eq_pred_c))
+                             : ex_pred_taken;
         ret_need_fl = mispred || ret_force_fl || ex_need_cs_flush_r || smc_active_now || branched_this_insn;
         ret_take_tf = trap_armed && !inhibit_tf && !ret_hlt_next;
         ret_take_db = dbg_data_trap_hit && !ret_hlt_next;
     end
 
-    // AGI Hazard & Back-to-Back Chaining Control (uses pre-registered ex_wb_non_ptr_mask_r -> -4ns!)
+    // AGI Hazard Across Both E and M (with 1c M->AG LEA bypass & 2c E->AG 32b pointer-load bypass!)
     wire [7:0] ex_wb_non_ptr_mask = ex_wb_non_ptr_mask_r;
-    wire       ex_modifies_esp    = (ex_uop.sec_op == SEC_PUSH) || (ex_uop.mem_op == MEM_PUSH) ||
-                                    (ex_uop.mem_op == MEM_POP)  || (ex_uop.op == OP_LEAVE);
-    wire [7:0] d2_addr_gmask_in   = d2_is_msrom_in ? 8'd0 : uop_addr_gpr_mask_fn(d2_uop_in, d2_mar);
+    wire       ex_modifies_esp    = ex_dec_r.modifies_esp;
+    // In 32-bit stack mode, simple PUSH/POP/CALL forward cand_sp_delta_w directly into [ESP+disp]!
+    wire       ex_esp_no_fwd      = ex_modifies_esp && !cur_stack32;
+    wire [7:0] d2_addr_gmask_in   = d2_is_msrom_in ? 8'd0 : uop_addr_gpr_mask_fn(d2_uop_in, d2_mar, d2_ea_ctl_in, d2_fast_amode_in, d2_fast_is_leave_in);
     wire [7:0] iq_addr_gpr_mask   = skid_valid ? skid_addr_gmask : d2_addr_gmask_in;
-    wire       iq_str_ea_hazard   = (ex_adv_esi_r && (iq_uop.addr_mode != ADDR_ESI) && iq_addr_gpr_mask[6]) ||
-                                    ((ex_adv_edi_r || ex_uop.sec_op == SEC_ST_EDI) && (iq_uop.addr_mode != ADDR_EDI) && iq_addr_gpr_mask[7]) ||
-                                    (ex_modifies_esp && (iq_uop.addr_mode != ADDR_STACK) && iq_addr_gpr_mask[4]);
-    wire       iq_agi_hazard      = ((ex_wb_non_ptr_mask & iq_addr_gpr_mask) != 8'd0) || iq_str_ea_hazard ||
-                                    ((ex_uop.op == OP_FLAGS_CTL) && (ex_adv_esi_r || ex_adv_edi_r));
+
+    wire       iq_can_ea_fwd      = (iq_fast_amode == ADDR_EA) && (
+                                    (iq_uop.mem_op != MEM_NONE && iq_uop.mem_op != MEM_IO_RD && iq_uop.mem_op != MEM_IO_WR) ||
+                                    ((iq_uop.op == OP_X87_DISPATCH) && (iq_mar.mod != 2'd3)) ||
+                                    (iq_uop.op == OP_LEA) || (iq_uop.op == OP_EA_CALC) || (iq_uop.op == OP_BT_EA));
+    wire [7:0] e_agi_gpr_mask     = use_raw_gpr ? 8'd0
+                                  : (ex_wb_non_ptr_mask_r & ~((e_ea_fwd_active && iq_can_ea_fwd) ? ex_ld32_fwd_mask_r : 8'd0));
+    wire       e_str_ea_hazard    = !use_raw_gpr && (
+                                    (ex_adv_esi_r && (iq_fast_amode != ADDR_ESI) && iq_addr_gpr_mask[6]) ||
+                                    ((ex_adv_edi_r || ex_uop.sec_op == SEC_ST_EDI) && (iq_fast_amode != ADDR_EDI) && iq_addr_gpr_mask[7]) ||
+                                    (ex_esp_no_fwd && (iq_fast_amode != ADDR_STACK) && iq_addr_gpr_mask[4]) ||
+                                    ((ex_uop.op == OP_FLAGS_CTL) && (ex_adv_esi_r || ex_adv_edi_r)));
+
+    wire       m_modifies_esp     = m_r.dec.modifies_esp;
+    wire       m_esp_no_fwd       = m_modifies_esp && !cur_stack32;
+    wire [7:0] m_agi_gpr_mask     = !m_valid_r ? 8'd0
+                                  : ((m_r.dec.wb_non_ptr_mask & ~(iq_can_ea_fwd ? m_r.ea_fwd_mask : 8'd0)) |
+                                     {m_r.dec.adv_edi || (m_r.uop.sec_op == SEC_ST_EDI), m_r.dec.adv_esi, 6'd0});
+    wire       m_str_ea_hazard    = m_valid_r && (m_esp_no_fwd && (iq_fast_amode != ADDR_STACK) && iq_addr_gpr_mask[4]);
+    wire       iq_agi_hazard      = (((e_agi_gpr_mask | m_agi_gpr_mask) & iq_addr_gpr_mask) != 8'd0) ||
+                                    e_str_ea_hazard || m_str_ea_hazard;
 
     wire       cur_is_br_op        = ex_is_br_op_r;
     wire       ex_writes_tmpa      = (ex_uop.dst == REG_TMPA);
     wire       cur_modifies_seg    = ex_seg_or_sys_op_r || cur_is_br_op;
-    wire       br_rel_pred_hit     = ex_pred_taken &&
-                                     ((!rel_br_fault && (rel_br_tgt == ex_pred_tgt) &&
-                                       ((ex_uop.op == OP_JMP_REL) || (ex_uop.op == OP_CALL_REL) ||
-                                        ((ex_uop.op == OP_JCC_REL) && ex_mar_cc_true))) ||
-                                      ((ex_state == EX_EXEC_CORE) && (ex_uop.op == OP_RET_NEAR) &&
-                                       !ret_br_fault_w && (ret_br_tgt_w == ex_pred_tgt)));
-    wire       cur_blocks_chain    = ex_seg_or_sys_op_r ||
-                                     (cur_is_br_op && !((ex_uop.op == OP_JCC_REL && !ex_mar_cc_true && !ex_pred_taken) ||
-                                                        br_rel_pred_hit));
+    // Pure-FF speculative branch-hit check (0 fres_r/Equal5/eflags_arch/32b-compare on e_can_chain_m -> ag_to_e_fire!)
+    // On a mispredicted OP_JCC_REL or RSB-miss OP_RET_NEAR, only ~10 control FFs are squashed at the bottom of always_ff!
+    wire       br_rel_pred_hit      = ex_pred_taken &&
+                                      ((!rel_br_fault && ex_rel_pred_eq_r &&
+                                        ((ex_uop.op == OP_JMP_REL) || (ex_uop.op == OP_CALL_REL) ||
+                                         (ex_uop.op == OP_JCC_REL))) ||
+                                       ((ex_state == EX_PRI_WR) && !pri_fault_r && pri_br_tgt_eq_r &&
+                                        ((ex_uop.op == OP_JMP_NEAR_ABS) || (ex_uop.op == OP_CALL_NEAR_ABS) ||
+                                         (ex_uop.op == OP_RET_NEAR))) ||
+                                       ((ex_state == EX_EXEC_CORE) && (ex_uop.op == OP_RET_NEAR)));
+    wire       cur_blocks_chain     = ex_seg_or_sys_op_r ||
+                                      (cur_is_br_op && !((ex_uop.op == OP_JCC_REL && !ex_pred_taken && !rel_br_fault) ||
+                                                         br_rel_pred_hit));
 
-    // Next MSROM uop candidate (uc_q_a = next_uaddr / call_uip; uc_q_b = cur_uip + 1)
-    z486_uop_t ms_uop_a, ms_uop_b, ms_next_uop;
+    // Next MSROM uop candidate (uc_q_a = next_uaddr / call_uip)
+    z486_uop_t ms_uop_a;
     assign ms_uop_a    = z486_uop_t'(uc_q_a);
-    assign ms_uop_b    = z486_uop_t'(uc_q_b);
-    wire [7:0] ms_a_amask    = uop_addr_gpr_mask_fn(ms_uop_a, ex_mar);
+    wire [7:0] ms_a_amask    = uop_addr_gpr_mask_fn(ms_uop_a, ex_mar, ex_ea_ctl, ms_uop_a.addr_mode, ms_uop_a.op == OP_LEAVE);
     wire       ms_str_ea_haz = (ex_adv_esi_r && (ms_uop_a.addr_mode != ADDR_ESI) && ms_a_amask[6]) ||
                                ((ex_adv_edi_r || ex_uop.sec_op == SEC_ST_EDI) && (ms_uop_a.addr_mode != ADDR_EDI) && ms_a_amask[7]) ||
-                               (ex_modifies_esp && (ms_uop_a.addr_mode != ADDR_STACK) && ms_a_amask[4]);
+                               (ex_esp_no_fwd && (ms_uop_a.addr_mode != ADDR_STACK) && ms_a_amask[4]);
     wire       ms_a_hazard   = ((ex_wb_non_ptr_mask & ms_a_amask) != 8'd0) || ms_str_ea_haz ||
                                (ex_writes_tmpa && (ms_uop_a.addr_mode == ADDR_TMPA)) ||
                                cur_modifies_seg;
-    wire       ms_sel_b      = (ex_uop.flow_op == FLOW_JCC) && !ret_jcc_taken;
-    assign ms_next_uop       = ms_sel_b ? ms_uop_b : ms_uop_a;
-    // Allow 1-cycle/iter REP STOS/MOVS/LODS streaming (UCOND_REP_CONT, pure ECX!=0) while
-    // keeping ALU -> ZF -> ret_jcc_taken 100% decoupled from ms_can_stream / ex_state!
-    wire       jcc_rep_cont_ok = (ex_uop.ucond == UCOND_REP_CONT) &&
-                                 ((ex_mar.asz32 ? jcc_ecx : {16'd0, jcc_ecx[15:0]}) != 32'd0) &&
+    // Allow 1-cycle/iter REP STOS/MOVS/LODS streaming (UCOND_REP_CONT, pure-FF jcc_ecx_zero) and
+    // zero-bubble REP entry/exit (UCOND_ECX_NZ / UCOND_ECX_Z) while keeping ALU -> ZF decoupled!
+    wire       jcc_rep_cont_ok = (ex_uop.ucond == UCOND_REP_CONT) && !jcc_ecx_zero &&
                                  !((!single_step && ((intr && EFLAGS[EFL_BIT_IF]) || (nmi_pend_now && !nmi_blocked))) || dbg_data_trap_hit);
-    wire       ms_can_stream   = ((ex_uop.flow_op != FLOW_JCC) || jcc_rep_cont_ok) && !cur_modifies_seg &&
+    wire       jcc_ecx_fast_ok = ((ex_uop.ucond == UCOND_ECX_NZ) && !jcc_ecx_zero) ||
+                                 ((ex_uop.ucond == UCOND_ECX_Z)  &&  jcc_ecx_zero);
+    wire       ms_can_stream   = ((ex_uop.flow_op != FLOW_JCC) || jcc_rep_cont_ok || jcc_ecx_fast_ok) && !cur_modifies_seg &&
                                  (!uop_has_mem_addr_fn(ms_uop_a) || !ms_a_hazard);
 
     // ONE Single Shared Candidate Address & Operand Predecode Calculator
@@ -3364,16 +3865,25 @@ module z486
     logic [2:0]  cand_sidx;
     logic [31:0] cand_off, cand_lin;
     logic        cand_aesi, cand_aedi;
-    logic [6:0]  cand_bits;
     logic [1:0]  cand_sz, cand_sa_sz;
     logic [3:0]  cand_bytes, cand_vipt_bytes;
     logic [5:0]  cand_sb_code;
     wire         cand_is_x87_prep_st = (cand_uop_in.op == OP_X87_DISPATCH) && (cand_uop_in.imm15 == X87_PREP_STORE);
-    wire [10:0]  cand_fop_w          = {cand_mar_in.opcode[2:0], cand_mar_in.modrm};
+    wire [10:0]  cand_fop_w          = (!cand_mar_in.pfx_0f && (cand_mar_in.opcode[7:3] == 5'b11011))
+                                     ? {cand_mar_in.opcode[2:0], cand_mar_in.mod, cand_mar_in.reg_f, cand_mar_in.rm} : 11'd0;
+    wire         cand_x87_is_cmd_reg = (cand_uop_in.op == OP_X87_DISPATCH) && (cand_uop_in.imm15 == X87_CMD) &&
+                                       (cand_fop_w[7:6] == 2'b11);
+    wire         cand_x87_is_pop     = (cand_uop_in.op == OP_X87_DISPATCH) && (cand_uop_in.imm15 == X87_COMMIT_POP);
+    wire         cand_x87_is_fnstsw  = (cand_uop_in.op == OP_X87_DISPATCH) && (cand_uop_in.imm15 == X87_FNSTSW_AX) &&
+                                       (cand_fop_w == 11'h7E0);
+    wire         cand_x87_is_m32     = (cand_uop_in.op == OP_X87_DISPATCH) && (cand_uop_in.imm15 == X87_CMD) &&
+                                       (cand_fop_w[7:6] != 2'b11) &&
+                                       ((cand_fop_w[10:8] == 3'd0) || ((cand_fop_w[10:8] == 3'd1) && (cand_fop_w[5:3] == 3'd0)) ||
+                                        (cand_fop_w[10:8] == 3'd2) || ((cand_fop_w[10:8] == 3'd3) && (cand_fop_w[5:3] == 3'd0)));
     wire [3:0]   cand_x87_prep_sb    = (cand_fop_w[10:8] == 3'd7 && (cand_fop_w[5:3] == 3'd2 || cand_fop_w[5:3] == 3'd3)) ? 4'd2 :
                                        (cand_fop_w[10:8] == 3'd1 || (cand_fop_w[10:8] == 3'd3 && cand_fop_w[5:3] != 3'd7)) ? 4'd4 : 4'd8;
     wire [7:0]   cand_wb_non_ptr_mask = uop_wb_non_ptr_mask_fn(cand_uop_in, cand_mar_in);
-    wire         cand_is_latch_wb     = uop_is_latch_wb_fn(cand_uop_in);
+    wire         cand_is_latch_wb     = uop_is_latch_wb_fn(cand_uop_in, cs_limit_max_r, cs_limit_ge64k_r, cand_mar_in.osz32);
     wire [5:0]   cand_eff_op          = resolve_eff_op_fn(cand_uop_in.op, cand_mar_in);
     wire         cand_alu_is_sub      = (cand_eff_op == OP_SUB) || (cand_eff_op == OP_CMP) ||
                                         (cand_eff_op == OP_SBB) || (cand_eff_op == OP_DEC) || (cand_eff_op == OP_NEG);
@@ -3385,7 +3895,8 @@ module z486
                                         (cand_uop_in.mem_op == MEM_LOAD_SYS);
     wire         cand_is_pure_load    = (cand_uop_in.mem_op == MEM_LOAD       || cand_uop_in.mem_op == MEM_POP        ||
                                          cand_uop_in.mem_op == MEM_LOAD_ZEXT8 || cand_uop_in.mem_op == MEM_LOAD_SEXT8 ||
-                                         cand_uop_in.mem_op == MEM_LOAD_ZEXT16|| cand_uop_in.mem_op == MEM_LOAD_SEXT16) &&
+                                         cand_uop_in.mem_op == MEM_LOAD_ZEXT16|| cand_uop_in.mem_op == MEM_LOAD_SEXT16||
+                                         cand_uop_in.mem_op == MEM_LOAD_SYS) &&
                                         (cand_uop_in.dst < 6'd20) &&
                                         (cand_uop_in.sec_op != SEC_PUSH) && (cand_uop_in.sec_op != SEC_ST_EDI) &&
                                         (cand_uop_in.sec_op != SEC_XCHG_REG) && (cand_uop_in.flag_ctl == FLG_NONE) &&
@@ -3414,25 +3925,46 @@ module z486
                                         (cand_uop_in.op == OP_FLAGS_CTL && cand_uop_in.imm15 == FCTL_IRET_COMMIT && pe && !vm);
     wire         cand_is_aam_op       = (cand_uop_in.op == OP_BCD && cand_uop_in.imm15 == BCD_AAM);
     wire         cand_is_wbinvd       = (cand_uop_in.op == OP_SYS_OP && cand_uop_in.imm15 == SYS_WBINVD);
+    wire         cand_is_lea          = (cand_uop_in.op == OP_LEA);
     wire         cand_seg_or_sys_op   = (cand_uop_in.op == OP_SEG_LOAD_RM) || cand_is_pm_op ||
                                         (cand_uop_in.op == OP_FLAGS_CTL)   || (cand_uop_in.op == OP_SYS_OP) ||
                                         (cand_uop_in.op == OP_EVENT_OP)    || (cand_uop_in.op == OP_BOUND);
+    z486_uop_dec_t cand_dec;
     logic        cand_sa_gpr, cand_sa_hi8, cand_sb_gpr, cand_sb_hi8, cand_dst_gpr, cand_dst_hi8;
     logic [2:0]  cand_sa_idx, cand_sa_sel, cand_sa_sub, cand_sb_idx, cand_sb_sub, cand_dst_idx;
-    logic [1:0]  cand_wb_sz, cand_sb_sel, cand_fsh_hi_sel, cand_fsh_lo_sel;
+    logic [2:0]  cand_fsh_hi_sel, cand_fsh_lo_sel;
+    logic [1:0]  cand_wb_sz, cand_sb_sel;
+    logic [7:0]  cand_ea_fwd_mask, cand_ld32_fwd_mask;
+    logic signed [5:0] cand_sp_delta, cand_e_sp_delta;
+    logic [31:0] cand_rel_tgt;
     logic        cand_is_fast_shxd, cand_is_fast_shift, cand_is_eu2_op, cand_is_multi_ex;
-    logic        cand_fsh_shxd, cand_fsh_rot, cand_fsh_right, cand_fsh_sar, cand_fsh_use_cl;
+    logic        cand_fsh_shxd, cand_fsh_rot, cand_fsh_right, cand_fsh_sar, cand_fsh_use_cl, cand_fsh_rc1;
     logic [4:0]  cand_fsh_imm_cnt;
 
+    wire [2:0]  iq_fast_seg_sel    = (iq_fast_amode == ADDR_STACK) ? SEG_SS :
+                                     (iq_fast_amode == ADDR_EDI)   ? SEG_ES : SEG_DEFAULT;
+    wire [2:0]  cand_fast_amode    = use_ms_cand ? ms_uop_a.addr_mode            : iq_fast_amode;
+    wire [2:0]  cand_fast_seg_sel  = use_ms_cand ? ms_uop_a.seg_sel              : iq_fast_seg_sel;
+    wire        cand_fast_is_push  = use_ms_cand ? (ms_uop_a.mem_op == MEM_PUSH) : iq_fast_is_push;
+    wire        cand_fast_is_leave = use_ms_cand ? (ms_uop_a.op == OP_LEAVE)     : iq_fast_is_leave;
+    wire [26:0] ag_cs_meip_blk_w   = segs[ZSEG_CS].base[31:5] + iq_macro_eip[31:5];
+    wire [31:0] ag_next_eip_raw_w  = iq_macro_eip + {28'd0, iq_mar.insn_len};
+
     always_comb begin
-        calc_uop_addr_fn(cand_uop_in, cand_mar_in, cand_ea_ctl, cand_ptr_gpr, gpr, segs, fast_ptr_tmpa,
-                         ss_base_plus_sp_w, cand_sp_delta_w,
+        logic [31:0] cand_neip_raw, cand_neip, cand_rel_sum;
+        calc_uop_addr_fn(cand_uop_in, cand_mar_in, cand_ea_ctl,
+                         cand_fast_amode, cand_fast_seg_sel, cand_fast_is_push, cand_fast_is_leave,
+                         gm, fast_ptr_esi, fast_ptr_edi,
+                         !use_ms_cand_r && m_valid_r, m_r.ea_fwd_mask, m_r.dec.wb_sz, m_r.mem_off,
+                         !use_ms_cand_r && e_ea_fwd_active, ex_ld32_fwd_mask_r, ex_dst_hi8_r, ex_wb_sz_r, e_ea_fwd_val_w,
+                         segs, fast_ptr_tmpa, ss_base_plus_sp_w, cand_sp_delta_w,
                          cand_slin, cand_sidx, cand_off, cand_lin, cand_aesi, cand_aedi);
 
-        cand_bits    = resolve_bits_fn(cand_mar_in, segs[ZSEG_SS].flags[7], cand_uop_in.sz_mode);
-        cand_sz      = (cand_bits == 7'd8)  ? 2'd0 :
-                       (cand_bits == 7'd16) ? 2'd1 :
-                       (cand_bits == 7'd32) ? 2'd2 : 2'd3;
+        cand_sz       = resolve_sz_fn(cand_mar_in, segs[ZSEG_SS].flags[7], cand_uop_in.sz_mode);
+        cand_neip_raw = (use_ms_cand ? macro_eip : iq_macro_eip) + {28'd0, cand_mar_in.insn_len};
+        cand_neip     = (cur_cs32_now || (cand_sz == 2'd2)) ? cand_neip_raw : {16'd0, cand_neip_raw[15:0]};
+        cand_rel_sum  = cand_neip + cand_mar_in.imm;
+        cand_rel_tgt  = (cand_sz == 2'd1) ? {16'd0, cand_rel_sum[15:0]} : cand_rel_sum;
         if (cand_is_aam_op ||
             ((cand_sz == 2'd0) && (cand_uop_in.op == OP_MUL || cand_uop_in.op == OP_IMUL ||
                                    cand_uop_in.op == OP_DIV || cand_uop_in.op == OP_IDIV))) begin
@@ -3440,7 +3972,7 @@ module z486
         end else begin
             cand_wb_sz = cand_sz;
         end
-        cand_bytes      = bits_to_bytes_fn(cand_bits);
+        cand_bytes      = 4'd1 << cand_sz;
         cand_vipt_bytes = cand_is_x87_prep_st ? cand_x87_prep_sb :
                           (cand_uop_in.mem_op == MEM_LOAD_ZEXT8  || cand_uop_in.mem_op == MEM_LOAD_SEXT8)  ? 4'd1 :
                           (cand_uop_in.mem_op == MEM_LOAD_ZEXT16 || cand_uop_in.mem_op == MEM_LOAD_SEXT16) ? 4'd2 :
@@ -3460,6 +3992,23 @@ module z486
                           cand_sb_gpr, cand_sb_idx, cand_sb_hi8);
         decode_reg_dst_fn(cand_uop_in.dst, (cand_wb_sz == 2'd0), cand_mar_in,
                           cand_dst_gpr, cand_dst_idx, cand_dst_hi8);
+
+        cand_ea_fwd_mask   = (cand_is_lea && cand_dst_gpr && (cand_dst_idx != 3'd4))
+                           ? (8'd1 << cand_dst_idx) : 8'd0;
+        cand_ld32_fwd_mask = (((cand_is_pure_load && (cand_uop_in.op != OP_LEAVE)) || cand_is_lea) &&
+                              cand_dst_gpr && (cand_dst_idx != 3'd4))
+                           ? (8'd1 << cand_dst_idx) : 8'd0;
+        if ((cand_uop_in.sec_op == SEC_PUSH) || (cand_uop_in.mem_op == MEM_PUSH)) begin
+            cand_sp_delta   = -$signed({2'b00, cand_bytes});
+            cand_e_sp_delta = -$signed({2'b00, cand_bytes});
+        end else if ((cand_uop_in.mem_op == MEM_POP) && (cand_uop_in.sec_op != SEC_ESP_ADD_IMM) &&
+                     !(cand_dst_gpr && (cand_dst_idx == 3'd4))) begin
+            cand_sp_delta   = $signed({2'b00, cand_bytes});
+            cand_e_sp_delta = $signed({2'b00, cand_bytes});
+        end else begin
+            cand_sp_delta   = 6'sd0;
+            cand_e_sp_delta = (cand_uop_in.mem_op == MEM_POP) ? $signed({2'b00, cand_bytes}) : 6'sd0;
+        end
 
         cand_sa_sel     = 3'd0;
         cand_sa_sub     = 3'd0;
@@ -3508,20 +4057,6 @@ module z486
             endcase
         end
 
-        cand_is_fast_shxd  = cand_sa_gpr && cand_sb_gpr && (cand_sz == 2'd2) && !cand_is_load_mem && !cand_is_store_mem &&
-                             ((cand_uop_in.op == OP_SHLD) || (cand_uop_in.op == OP_SHRD));
-        cand_is_fast_shift = cand_is_fast_shxd ||
-                             (cand_sa_gpr && (cand_sz == 2'd2) && !cand_is_load_mem && !cand_is_store_mem &&
-                              (cand_uop_in.op == OP_SHIFT_MAR) && (cand_mar_in.reg_f[2] || !cand_mar_in.reg_f[1]) &&
-                              (cand_uop_in.flag_ctl == FLG_SHIFT));
-        cand_is_eu2_op     = !cand_is_fast_shift && (
-                             (cand_uop_in.op == OP_SHIFT_MAR) || (cand_uop_in.op == OP_SHL)  ||
-                             (cand_uop_in.op == OP_SHR)       || (cand_uop_in.op == OP_SAR)  ||
-                             (cand_uop_in.op == OP_SHLD)      || (cand_uop_in.op == OP_SHRD) ||
-                             (cand_uop_in.op == OP_MUL)       || (cand_uop_in.op == OP_IMUL) ||
-                             (cand_uop_in.op == OP_DIV)       || (cand_uop_in.op == OP_IDIV));
-        cand_is_multi_ex   = cand_is_eu2_op || cand_is_x87_op || cand_is_pm_op || cand_is_aam_op || cand_is_wbinvd;
-
         cand_fsh_shxd    = (cand_uop_in.op == OP_SHLD) || (cand_uop_in.op == OP_SHRD);
         cand_fsh_rot     = !cand_fsh_shxd && !cand_mar_in.reg_f[2];
         cand_fsh_right   = cand_fsh_shxd ? (cand_uop_in.op == OP_SHRD) : cand_mar_in.reg_f[0];
@@ -3530,83 +4065,248 @@ module z486
                                          : !((cand_sb_code == REG_IMM_MAR) || (cand_sb_code == REG_IMM_UOP));
         cand_fsh_imm_cnt = (cand_fsh_shxd || (cand_sb_code == REG_IMM_MAR))
                          ? cand_mar_in.imm[4:0] : cand_uop_in.imm15[4:0];
+        cand_fsh_rc1     = !cand_fsh_shxd && (cand_mar_in.reg_f[2:1] == 2'b01) &&
+                           !cand_fsh_use_cl && (cand_fsh_imm_cnt == 5'd1);
+        cand_is_fast_shxd  = cand_sa_gpr && cand_sb_gpr && ((cand_sz == 2'd1) || (cand_sz == 2'd2)) &&
+                             !cand_is_load_mem && !cand_is_store_mem &&
+                             ((cand_uop_in.op == OP_SHLD) || (cand_uop_in.op == OP_SHRD));
+        cand_is_fast_shift = cand_is_fast_shxd ||
+                             (cand_sa_gpr && (cand_sz != 2'd3) && !cand_is_load_mem && !cand_is_store_mem &&
+                              (cand_uop_in.op == OP_SHIFT_MAR) && (cand_mar_in.reg_f[2] || !cand_mar_in.reg_f[1] || cand_fsh_rc1) &&
+                              (cand_uop_in.flag_ctl == FLG_SHIFT));
+        cand_is_eu2_op     = !cand_is_fast_shift && (
+                             (cand_uop_in.op == OP_SHIFT_MAR) || (cand_uop_in.op == OP_SHL)  ||
+                             (cand_uop_in.op == OP_SHR)       || (cand_uop_in.op == OP_SAR)  ||
+                             (cand_uop_in.op == OP_SHLD)      || (cand_uop_in.op == OP_SHRD) ||
+                             (cand_uop_in.op == OP_MUL)       || (cand_uop_in.op == OP_IMUL) ||
+                             (cand_uop_in.op == OP_DIV)       || (cand_uop_in.op == OP_IDIV));
+        cand_is_multi_ex   = cand_is_eu2_op || cand_is_x87_op || cand_is_pm_op || cand_is_aam_op || cand_is_wbinvd;
         if (!cand_fsh_right) begin
-            cand_fsh_hi_sel = 2'd0;
-            cand_fsh_lo_sel = cand_fsh_shxd ? 2'd1 : (cand_fsh_rot ? 2'd0 : 2'd2);
+            cand_fsh_hi_sel = cand_fsh_rot ? 3'd1 : 3'd0;
+            cand_fsh_lo_sel = cand_fsh_shxd ? 3'd3 : (cand_fsh_rot ? 3'd1 : 3'd5);
         end else begin
-            cand_fsh_hi_sel = cand_fsh_shxd ? 2'd1 : (cand_fsh_rot ? 2'd0 : (cand_fsh_sar ? 2'd2 : 2'd3));
-            cand_fsh_lo_sel = 2'd0;
+            cand_fsh_hi_sel = cand_fsh_shxd ? 3'd2 : (cand_fsh_rot ? 3'd1 : (cand_fsh_sar ? 3'd3 : 3'd4));
+            cand_fsh_lo_sel = cand_fsh_shxd ? 3'd4 : (cand_fsh_rot ? 3'd1 : (cand_fsh_sar ? 3'd2 : 3'd0));
         end
+
+        cand_dec.sz              = cand_sz;
+        cand_dec.wb_sz           = cand_wb_sz;
+        cand_dec.sa_sz           = cand_sa_sz;
+        cand_dec.sa_gpr          = cand_sa_gpr;
+        cand_dec.sa_mem          = (cand_uop_in.src_a == REG_MEM_VAL);
+        cand_dec.sa_meip         = (cand_uop_in.src_a == REG_MACRO_EIP);
+        cand_dec.sa_hi8          = cand_sa_hi8;
+        cand_dec.sa_sidx         = cand_sa_sidx;
+        cand_dec.sa_sel          = cand_sa_sel;
+        cand_dec.sa_sub          = cand_sa_sub;
+        cand_dec.sb_hi8          = cand_sb_hi8;
+        cand_dec.sb_idx          = cand_sb_idx;
+        cand_dec.sb_sub          = cand_sb_sub;
+        cand_dec.sb_sel          = cand_sb_sel;
+        cand_dec.bytes           = cand_bytes;
+        cand_dec.is_x87_prep_st  = cand_is_x87_prep_st;
+        cand_dec.x87_is_cmd_reg  = cand_x87_is_cmd_reg;
+        cand_dec.x87_is_pop      = cand_x87_is_pop;
+        cand_dec.x87_is_fnstsw   = cand_x87_is_fnstsw;
+        cand_dec.x87_is_m32      = cand_x87_is_m32;
+        cand_dec.wb_non_ptr_mask = cand_wb_non_ptr_mask;
+        cand_dec.ld32_fwd_mask   = cand_ld32_fwd_mask;
+        cand_dec.is_lea          = cand_is_lea;
+        cand_dec.is_latch_wb     = cand_is_latch_wb;
+        cand_dec.is_fast_shift   = cand_is_fast_shift;
+        cand_dec.is_eu2_op       = cand_is_eu2_op;
+        cand_dec.is_pm_op        = cand_is_pm_op;
+        cand_dec.is_multi_ex     = cand_is_multi_ex;
+        cand_dec.has_sec_wr      = cand_has_sec_wr;
+        cand_dec.is_br_op        = cand_is_br_op;
+        cand_dec.seg_or_sys_op   = cand_seg_or_sys_op;
+        cand_dec.fsh_use_cl      = cand_fsh_use_cl;
+        cand_dec.fsh_right       = cand_fsh_right;
+        cand_dec.fsh_rot         = cand_fsh_rot;
+        cand_dec.fsh_shxd        = cand_fsh_shxd;
+        cand_dec.fsh_sar         = cand_fsh_sar;
+        cand_dec.fsh_rc1         = cand_fsh_rc1;
+        cand_dec.fsh_imm_cnt     = cand_fsh_imm_cnt;
+        cand_dec.fsh_hi_sel      = cand_fsh_hi_sel;
+        cand_dec.fsh_lo_sel      = cand_fsh_lo_sel;
+        cand_dec.eff_op          = cand_eff_op;
+        cand_dec.alu_is_sub      = cand_alu_is_sub;
+        cand_dec.alu_use_cf      = cand_alu_use_cf;
+        cand_dec.is_cmpxchg      = cand_is_cmpxchg;
+        cand_dec.seg_lin         = cand_slin;
+        cand_dec.eff_seg         = cand_sidx;
+        cand_dec.is_load_mem     = cand_is_load_mem;
+        cand_dec.is_pure_load    = cand_is_pure_load;
+        cand_dec.dst_hi8         = cand_dst_hi8;
+        cand_dec.load_fmt        = cand_load_fmt;
+        cand_dec.adv_esi         = cand_aesi;
+        cand_dec.adv_edi         = cand_aedi;
+        cand_dec.modifies_esp    = (cand_uop_in.sec_op == SEC_PUSH) || (cand_uop_in.mem_op == MEM_PUSH) ||
+                                   (cand_uop_in.mem_op == MEM_POP)  || (cand_uop_in.op == OP_LEAVE);
+        cand_dec.rel_tgt         = cand_rel_tgt;
+        cand_dec.rel_fault       = (cand_rel_tgt > cs_limit);
+        cand_dec.rel_pred_eq     = (cand_rel_tgt == iq_pred_tgt);
     end
 
     wire boundary_nmi = !single_step && nmi_pend_now && !nmi_blocked;
     wire boundary_irq = !single_step && intr && EFLAGS[EFL_BIT_IF] && !inhibit_irq;
     wire boundary_int = boundary_nmi || boundary_irq;
 
-    // Safe back-to-back D2 -> EX_RUN chaining condition (100% decoupled from ALU / branch / read_src_a cones!)
+    // Stage-M VIPT finalization, hold-latch selection & E->M store-to-load forward/stall
+    reg          m_lat_reprobe_r;
+    wire         m_raw_seg_fault   = ex_vipt_seg_fault;
+    wire         m_raw_ld_hit      = ex_vipt_hit;
+    wire [31:0]  m_raw_rdata       = ex_vipt_rdata;
+    wire         m_raw_rd_tlb_ok   = !ex_vipt_seg_fault && vipt_single_dw_w && vipt_rd_tlb_ok_w;
+    wire         m_raw_st_tlb_ok   = !ex_vipt_seg_fault && vipt_single_dw_w && vipt_wr_tlb_ok_w && !vipt_is_vga_w;
+    wire         m_raw_st_vga_ok   = !ex_vipt_seg_fault && vipt_single_dw_w && vipt_wr_tlb_ok_w &&  vipt_is_vga_w;
+    wire         m_raw_probe_ok    = vipt_probe_w_ok_w;
+    wire         m_raw_is_vga      = vipt_is_vga_w;
+    wire [31:0]  m_raw_phys        = vipt_phys_w;
+
+    wire         e_has_live_store  = !use_raw_gpr && (cur_is_store_mem || ex_has_sec_wr_r);
+    wire         m_is_ld_or_rmw    = m_r.dec.is_load_mem || m_is_rmw_w;
+    wire         m_cross_dw_c      = m_r.vipt_bytes[3] ||
+                                     (({1'b0, m_r.mem_lin[1:0]} + {1'b0, m_r.vipt_bytes[2:0]}) > 4'd4);
+    wire         e_cross_dw_c      = cur_bytes[3] ||
+                                     (({1'b0, cur_mem_lin[1:0]} + {1'b0, cur_bytes[2:0]}) > 4'd4);
+    wire         m_e_addr_conflict = m_valid_r && m_is_ld_or_rmw && e_has_live_store &&
+                                     ((ex_has_sec_wr_r && (ex_state != EX_SEC_WR)) ||
+                                      (ex_state == EX_X87_WAIT) ||
+                                      (m_r.mem_lin[11:2] == cur_mem_lin[11:2]) ||
+                                      m_cross_dw_c || e_cross_dw_c);
+    wire [31:0]  e_non_alu_st_val  = (ex_uop.op == OP_CALL_REL)
+                                   ? ((ex_sz_r == 2'd1) ? {16'd0, cur_next_eip[15:0]} : cur_next_eip)
+                                   : cur_src_a;
+    wire         e_can_exact_fwd   = !use_raw_gpr && ((ex_state == EX_RUN) || (ex_state == EX_EXEC_CORE)) &&
+                                     cur_is_only_st && !ex_has_sec_wr_r && !cur_is_multi_ex && !cur_is_latch_wb &&
+                                     !ex_run_st_fault && ((ex_uop.op == OP_MOV) || (ex_uop.op == OP_CALL_REL)) &&
+                                     e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w;
+    // Pure-FF E->M exact store-to-load forward (100% decoupled from check_segment_access & vipt_tlb!)
+    wire         e_m_exact_fwd     = vipt_owner_is_m && m_is_ld_or_rmw && e_can_exact_fwd &&
+                                     e_st_tlb_ok_r && !e_is_vga_r &&
+                                     (m_r.dec.eff_seg == ex_eff_seg_r) && (m_r.dec.seg_lin == ex_seg_lin_r) &&
+                                     (m_is_sys_mem_w == cur_is_sys_mem) &&
+                                     (m_r.mem_lin == cur_mem_lin) && (m_r.vipt_bytes == ex_vipt_bytes_r);
+    wire         e_m_raw_stall     = m_e_addr_conflict && !e_m_exact_fwd;
+
+    wire         m_eff_ld_ok       = e_m_exact_fwd   ? 1'b1             : (vipt_owner_is_m ? m_raw_ld_hit    : (m_lat_valid_r && m_lat_ld_ok_r));
+    wire [31:0]  m_eff_rdata       = e_m_exact_fwd   ? e_non_alu_st_val : (vipt_owner_is_m ? m_raw_rdata     : m_lat_rdata_r);
+    wire         m_eff_seg_fault   = e_m_exact_fwd   ? 1'b0             : (vipt_owner_is_m ? m_raw_seg_fault : (m_lat_valid_r && m_lat_seg_fault_r));
+    wire [7:0]   m_eff_seg_vec     = vipt_owner_is_m ? ex_vipt_seg_vec  : m_lat_seg_vec_r;
+    wire         m_eff_seg_herr    = vipt_owner_is_m ? ex_vipt_seg_herr : m_lat_seg_herr_r;
+    wire [15:0]  m_eff_seg_err     = vipt_owner_is_m ? ex_vipt_seg_err  : m_lat_seg_err_r;
+    wire         m_eff_rd_tlb_ok   = e_m_exact_fwd   ? 1'b1             : (vipt_owner_is_m ? m_raw_rd_tlb_ok : (m_lat_valid_r && m_lat_rd_tlb_ok_r));
+    wire         m_eff_st_tlb_ok   = e_m_exact_fwd   ? 1'b1             : (vipt_owner_is_m ? m_raw_st_tlb_ok : (m_lat_valid_r && m_lat_st_tlb_ok_r));
+    wire         m_eff_st_vga_ok   = e_m_exact_fwd   ? 1'b0             : (vipt_owner_is_m ? m_raw_st_vga_ok : (m_lat_valid_r && m_lat_st_vga_ok_r));
+    wire         m_eff_probe_ok    = e_m_exact_fwd   ? 1'b1             : (vipt_owner_is_m ? m_raw_probe_ok  : (m_lat_valid_r && m_lat_probe_w_ok_r));
+    wire         m_eff_is_vga      = e_m_exact_fwd   ? 1'b0             : (vipt_owner_is_m ? m_raw_is_vga    : (m_lat_valid_r && m_lat_is_vga_r));
+    wire [31:0]  m_eff_phys        = e_m_exact_fwd   ? e_phys_r         : (vipt_owner_is_m ? m_raw_phys      : m_lat_phys_r);
+
+    // Pure-FF M->E chaining condition (100% decoupled from ex_vipt_hit / check_segment_access / vipt_tlb!)
     logic chain_ret_fire;
     always_comb begin
         chain_ret_fire = 1'b0;
         case (ex_state)
             EX_RUN: begin
-                if (x87_fast_reg_fire) begin
+                if (x87_fast_reg_fire || x87_fast_fnstsw_fire || cur_is_fast_shift || e_run_pure_ld_ret) begin
                     chain_ret_fire = 1'b1;
-                end else if (!x87_need_pre) begin
-                    if (cur_is_load_mem) begin
-                        chain_ret_fire = !ex_vipt_seg_fault && ex_vipt_hit && cur_is_pure_load;
-                    end else if (!cur_is_rmw && !cur_is_probe_w && !cur_is_io_mem && !cur_is_multi_ex &&
-                                 !cur_is_latch_wb && !ex_has_sec_wr_r) begin
-                        chain_ret_fire = !cur_is_only_st || (!ex_vipt_seg_fault && ex_vipt_hit);
-                    end
+                end else if (!x87_need_pre && !cur_is_load_mem && !cur_is_rmw && !cur_is_probe_w &&
+                             !cur_is_io_mem && !cur_is_multi_ex && !cur_is_latch_wb && !ex_has_sec_wr_r) begin
+                    chain_ret_fire = !cur_is_only_st || (e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w);
                 end
             end
             EX_AUTH_RD:   chain_ret_fire = mmu_auth_done && !mmu_auth_fault && cur_is_pure_load;
             EX_EXEC_CORE: begin
-                if (x87_fast_m32_fire) begin
+                if (x87_fast_m32_fire || cur_is_pure_load) begin
                     chain_ret_fire = 1'b1;
                 end else if (!cur_is_multi_ex && !cur_is_latch_wb && !ex_has_sec_wr_r) begin
-                    chain_ret_fire = !cur_is_store_mem || (!ex_vipt_seg_fault && ex_vipt_hit);
+                    chain_ret_fire = !cur_is_store_mem || (e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w);
                 end
             end
             EX_AAM_DIV:   chain_ret_fire = (aam_cnt == 4'd0);
             EX_SIDE_WAIT: chain_ret_fire = eu2_done && !eu2_div_fault && !cur_is_store_mem;
-            EX_X87_WAIT:  chain_ret_fire = x87_done && !x87_irq_abort && !x87_fault && !(cur_is_store_mem && !x87_sup_mem_wr);
-            EX_PRI_WR:    chain_ret_fire = !pri_fault_r && (!cur_is_store_mem || (!ex_vipt_seg_fault && ex_vipt_hit)) &&
-                                           !ex_has_sec_wr_r;
-            EX_SEC_WR:    chain_ret_fire = !ex_vipt_seg_fault && ex_vipt_hit;
+            EX_X87_WAIT:  chain_ret_fire = x87_done && !x87_irq_abort && !x87_fault && !cur_is_store_mem;
+            EX_PRI_WR:    chain_ret_fire = !pri_fault_r && !ex_has_sec_wr_r &&
+                                           (!cur_is_store_mem || (e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w));
+            EX_SEC_WR:    chain_ret_fire = e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w;
             EX_SEC_WAIT:  chain_ret_fire = mmu_auth_done && !mmu_auth_fault &&
                                            !(!ex_sec_is_second_r && ex_has_sec_wr_r);
             default: ;
         endcase
     end
 
-    wire chain_env_ok    = !ex_flush_v_r && !halted && !throttle_hold && !single_step &&
-                           !EFLAGS[EFL_BIT_TF] && !inhibit_irq && !inhibit_tf && !nmi_pend_now &&
-                           !(intr && EFLAGS[EFL_BIT_IF]) && !smc_pending_r && !smc_chain_guard &&
-                           (!ex_pred_taken || br_rel_pred_hit) && !ex_need_cs_flush_r && !branched_this_insn &&
-                           !(trap_armed && !inhibit_tf) && !dbg_data_trap_hit;
-    wire ex_can_chain_d2 = chain_ret_fire && ex_uop.uop_end && chain_env_ok &&
-                           !cur_blocks_chain && !iq_agi_hazard && !iq_non_bp_fault && !dr7_any_en_now &&
-                           (ex_uop.sec_op != SEC_XCHG_REG);
+    wire chain_env_ok      = !ex_flush_v_r && !halted && !throttle_hold && !single_step &&
+                             !EFLAGS[EFL_BIT_TF] && !inhibit_irq && !inhibit_tf && !nmi_pend_now &&
+                             !(intr && EFLAGS[EFL_BIT_IF]) && !smc_pending_r && !smc_chain_guard && !smc_meip_guard &&
+                             (!ex_pred_taken || br_rel_pred_hit) && !ex_need_cs_flush_r && !branched_this_insn &&
+                             !(trap_armed && !inhibit_tf) && !dbg_data_trap_hit;
+    wire idle_env_ok       = (ex_state == EX_IDLE) && !ex_flush_v_r && !halted &&
+                             !throttle_hold && !(single_step && dbg_first_done) && !boundary_int;
+    wire e_can_chain_m     = chain_ret_fire && ex_uop.uop_end && chain_env_ok &&
+                             !cur_blocks_chain;
+    wire ex_can_chain_d2   = e_can_chain_m;
+    (* maxfan = 48 *) wire m_to_e_fire = m_valid_r && !m_lat_reprobe_r && !e_m_raw_stall && (idle_env_ok || e_can_chain_m);
 
-    wire idle_can_take     = (ex_state == EX_IDLE) && !ex_flush_v_r && !halted &&
-                             !throttle_hold && !(single_step && dbg_first_done) && !boundary_int &&
-                             bp_chk_ok;
-    wire d2_can_take       = idle_can_take || ex_can_chain_d2;
-    wire can_accept_d2_ctl /* synthesis keep */ = d2_can_take && iq_valid;
-    wire can_accept_d2     /* synthesis keep */ = d2_can_take && iq_valid;
+    wire iq_uses_vipt      = uop_uses_vipt_fn(iq_uop);
+    wire ag_stream_m_ok    = !use_ms_cand_r && !iq_is_msrom && !iq_non_bp_fault &&
+                             !dr7_any_en_now && !single_step && !EFLAGS[EFL_BIT_TF] && !iq_agi_hazard;
+    wire m_blocks_ag       = m_valid_r && (m_r.dec.seg_or_sys_op || m_r.inhibit_irq);
+    wire e_pri_sec_final   = (((ex_state == EX_PRI_WR) && !pri_fault_r && !ex_has_sec_wr_r &&
+                               (!cur_is_store_mem || (e_vipt_ok && !e_seg_fault_r))) ||
+                              ((ex_state == EX_SEC_WR) && e_vipt_ok && !e_seg_fault_r));
+    wire e_sec_wait_final  = (ex_state == EX_SEC_WAIT) && !(!ex_sec_is_second_r && ex_has_sec_wr_r);
+    wire e_wait_can_fill_m = !m_valid_r && !use_ms_cand_r && !cur_modifies_seg &&
+                             ((d2_vipt_ready && !cur_is_store_mem && !ex_has_sec_wr_r &&
+                               ((ex_state == EX_AUTH_RD) || (ex_state == EX_SIDE_WAIT) ||
+                                (ex_state == EX_X87_WAIT) || (ex_state == EX_AAM_DIV))) ||
+                              (d2_vipt_ready && (ex_state == EX_RUN) && !e_vipt_ok &&
+                               cur_is_only_st && !cur_is_latch_wb && !ex_has_sec_wr_r) ||
+                              ((e_sec_wait_final || e_pri_sec_final) && (!iq_uses_vipt || d2_vipt_ready))) &&
+                             !ex_flush_v_r && !halted && !throttle_hold && !boundary_int &&
+                             !smc_pending_r && !smc_chain_guard;
+    wire ag_chain_e_ok     = !use_ms_cand_r && !iq_any_fault && !dr7_any_en_now &&
+                             !single_step && !EFLAGS[EFL_BIT_TF] && !iq_agi_hazard;
+    (* maxfan = 64 *) wire ag_to_m_fire = iq_valid && ag_stream_m_ok && !m_blocks_ag &&
+                             ((((idle_env_ok || e_can_chain_m) && (iq_uses_vipt || cand_is_br_op)) && !m_valid_r) ||
+                              m_to_e_fire || e_wait_can_fill_m);
+    (* maxfan = 48 *) wire ag_to_e_fire = iq_valid && !m_valid_r && !ag_to_m_fire &&
+                             ((idle_env_ok && bp_chk_ok) || (e_can_chain_m && ag_chain_e_ok));
+    wire d2_can_take       = ag_to_m_fire || ag_to_e_fire;
 
     // Speculative Stage-1 VIPT Preread Mux (strictly driven by registered state — NO ex_vipt_hit loop!)
-    wire ex_replay_vipt   = (ex_state == EX_RUN) && (cur_is_load_mem || cur_is_rmw) &&
-                            !vipt_probe_match_w && !ex_vipt_launched;
-    wire ex_might_end_now = (ex_state != EX_IDLE) && (ex_state != EX_MSROM_LAT) && (ex_state != EX_MSROM_ADDR) &&
-                            ex_uop.uop_end && chain_env_ok && !cur_blocks_chain && !iq_agi_hazard;
-    wire ex_msrom_mid_now = (ex_state != EX_IDLE) && (ex_state != EX_MSROM_LAT) && (ex_state != EX_MSROM_ADDR) &&
-                            !ex_uop.uop_end && !ms_a_hazard;
+    wire ex_replay_vipt     = !e_vipt_ok && (ex_state == EX_RUN) && (cur_is_load_mem || cur_is_rmw) &&
+                              !vipt_probe_match_w && !ex_vipt_launched;
+    wire e_exact_fwd_pre    = !use_raw_gpr && ((ex_state == EX_RUN) || (ex_state == EX_EXEC_CORE)) &&
+                              cur_is_only_st && !ex_has_sec_wr_r && !cur_is_multi_ex && !cur_is_latch_wb &&
+                              ((ex_uop.op == OP_MOV) || (ex_uop.op == OP_CALL_REL)) &&
+                              (!e_vipt_ok || (e_st_tlb_ok_r && !e_seg_fault_r));
+    wire m_likely_exact_fwd = m_first_cyc_r && m_is_ld_or_rmw && e_exact_fwd_pre &&
+                              (m_r.dec.eff_seg == ex_eff_seg_r) && (m_r.dec.seg_lin == ex_seg_lin_r) &&
+                              (m_is_sys_mem_w == cur_is_sys_mem) &&
+                              (m_r.mem_lin == cur_mem_lin) && (m_r.vipt_bytes == ex_vipt_bytes_r);
+    wire e_slow_mem_busy    = (ex_state == EX_RMW_PROBE) || (ex_state == EX_AUTH_RD) || (ex_state == EX_SEC_WAIT);
+    wire m_need_reprobe     = m_valid_r && m_uses_vipt_w && !(m_e_addr_conflict && e_slow_mem_busy) &&
+                              ((m_e_addr_conflict && !m_likely_exact_fwd) || m_lat_reprobe_r);
+    wire e_non_vipt_safe    = !cur_uses_vipt && !ex_has_sec_wr_r && !use_ms_cand_r &&
+                              (ex_state != EX_MSROM_LAT) && (ex_state != EX_MSROM_ADDR);
+    wire e_msrom_end_safe   = !e_from_m_r && !use_ms_cand_r && !cur_is_store_mem &&
+                              ((ex_state == EX_AUTH_RD)   || (ex_state == EX_EXEC_CORE) ||
+                               (ex_state == EX_SIDE_WAIT) || (ex_state == EX_X87_WAIT)  ||
+                               (ex_state == EX_AAM_DIV)   || (ex_state == EX_SEC_WAIT));
+    wire e_safe_for_m_vipt  = (ex_state == EX_IDLE) || e_non_vipt_safe || e_sec_wait_final || e_pri_sec_final ||
+                              ((e_vipt_ok || e_msrom_end_safe) && !cur_is_latch_wb && !ex_has_sec_wr_r &&
+                               !(((ex_state == EX_SIDE_WAIT) || (ex_state == EX_X87_WAIT)) && cur_is_store_mem) &&
+                               (ex_state != EX_PRI_WR) && (ex_state != EX_SEC_WR));
+    wire ex_msrom_mid_now  = (ex_state != EX_IDLE) && (ex_state != EX_MSROM_LAT) && (ex_state != EX_MSROM_ADDR) &&
+                             !ex_uop.uop_end && !ms_a_hazard;
+    logic d2_preread_is_m, d2_preread_is_ag;
 
     always_comb begin
-        d2_vipt_preread = 1'b0;
-        d2_vipt_lin     = cand_lin;
+        d2_vipt_preread  = 1'b0;
+        d2_vipt_lin      = cand_lin;
+        d2_preread_is_m  = 1'b0;
+        d2_preread_is_ag = 1'b0;
         if (ex_replay_vipt) begin
             d2_vipt_preread = 1'b1;
             d2_vipt_lin     = cur_mem_lin;
@@ -3615,39 +4315,38 @@ module z486
             d2_vipt_lin     = cur_mem_lin;
         end else if (ex_state == EX_MSROM_LAT) begin
             d2_vipt_preread = uop_uses_vipt_fn(ms_uop_a);
+        end else if (rep_pipe_active) begin
+            d2_vipt_preread = 1'b1;
+            d2_vipt_lin     = {rep_ds_lin_hi_r, rep_ds_next_lin_lo_r[11:0] + {8'd0, cur_bytes}}; // DS:[ESI + 2*step]
         end else if (ex_msrom_mid_now && uop_uses_vipt_fn(ms_uop_a)) begin
             d2_vipt_preread = 1'b1;
-        end else if (!use_ms_cand && (idle_can_take || ex_might_end_now) && iq_valid &&
-                     !iq_is_msrom && uop_uses_vipt_fn(iq_uop)) begin
+        end else if (m_need_reprobe && e_safe_for_m_vipt) begin
             d2_vipt_preread = 1'b1;
+            d2_vipt_lin     = m_r.mem_lin;
+            d2_preread_is_m = 1'b1;
+        end else if (!use_ms_cand && (!m_valid_r || e_safe_for_m_vipt) && iq_valid &&
+                     !iq_is_msrom && !iq_agi_hazard && !m_blocks_ag && uop_uses_vipt_fn(iq_uop)) begin
+            d2_vipt_preread  = 1'b1;
+            d2_preread_is_ag = 1'b1;
         end
     end
 
-    // Registered-Only Dual-Port MSROM Address Mux (decoupled from ret_fire / can_accept_d2_ctl / eval_ucond_fn!)
-    wire [8:0] stream_next_uip  = (ex_uop.flow_op == FLOW_RET) ? call_uip[8:0] : ex_uop.next_uaddr[8:0];
-    wire       ms_can_stream_ce = !cur_modifies_seg && (!uop_has_mem_addr_fn(ms_uop_a) || !ms_a_hazard);
+    // Registered-Only Single-Port MSROM Address Mux (decoupled from ret_fire / eval_ucond_fn!)
+    wire ms_can_stream_ce = !cur_modifies_seg && (!uop_has_mem_addr_fn(ms_uop_a) || !ms_a_hazard);
     always_comb begin
         if (ex_state == EX_MSROM_ADDR) begin
             uc_addr_a = cur_uip[8:0];
-            uc_addr_b = 9'd0;
             uc_ce_a   = 1'b1;
-            uc_ce_b   = 1'b0;
         end else if (ex_state == EX_MSROM_LAT) begin
             uc_addr_a = (ms_uop_a.flow_op == FLOW_RET) ? call_uip[8:0] : ms_uop_a.next_uaddr[8:0];
-            uc_addr_b = cur_uip[8:0] + 9'd1;
             uc_ce_a   = 1'b1;
-            uc_ce_b   = 1'b1;
         end else if ((ex_state != EX_IDLE) && !ex_uop.uop_end) begin
             uc_addr_a = (ms_uop_a.flow_op == FLOW_RET) ? ret_next_call_uip[8:0]
                                                        : ms_uop_a.next_uaddr[8:0];
-            uc_addr_b = stream_next_uip + 9'd1;
             uc_ce_a   = ret_fire && ms_can_stream_ce;
-            uc_ce_b   = ret_fire && ms_can_stream_ce;
         end else begin
             uc_addr_a = iq_msrom_entry[8:0];
-            uc_addr_b = 9'd0;
-            uc_ce_a   = can_accept_d2_ctl && !iq_non_bp_fault && iq_is_msrom;
-            uc_ce_b   = 1'b0;
+            uc_ce_a   = ag_to_e_fire && !iq_non_bp_fault && iq_is_msrom;
         end
     end
 
@@ -3668,6 +4367,11 @@ module z486
             pm_etrap_r       <= 1'b0;
             pm_wait_mode_r   <= 2'd1;
             use_ms_cand_r    <= 1'b0;
+            rep_pipe_r       <= 1'b0;
+            m_valid_r        <= 1'b0;
+            m_first_cyc_r    <= 1'b0;
+            e_from_m_r       <= 1'b0;
+            e_leg_probed_r   <= 1'b0;
             ex_state         <= EX_PM_WAIT;
             exc_notify_valid <= 1'b1;
             exc_notify_vec   <= vec;
@@ -3688,6 +4392,11 @@ module z486
             pm_etrap_r       <= 1'b0;
             pm_wait_mode_r   <= 2'd1;
             use_ms_cand_r    <= 1'b0;
+            rep_pipe_r       <= 1'b0;
+            m_valid_r        <= 1'b0;
+            m_first_cyc_r    <= 1'b0;
+            e_from_m_r       <= 1'b0;
+            e_leg_probed_r   <= 1'b0;
             ex_state         <= EX_PM_WAIT;
             exc_notify_valid <= 1'b1;
             exc_notify_vec   <= vec;
@@ -3696,6 +4405,31 @@ module z486
         end
     endtask
 
+    task automatic latch_leg_vipt_probe_task;
+        begin
+            e_ld_ok_r      <= ex_vipt_hit && !ex_vipt_seg_fault;
+            e_st_tlb_ok_r  <= vipt_probe_w_ok_w && !vipt_is_vga_w;
+            e_st_vga_ok_r  <= vipt_probe_w_ok_w && vipt_is_vga_w;
+            e_rd_tlb_ok_r  <= !ex_vipt_seg_fault && vipt_probe_match_w && vipt_single_dw_w && vipt_rd_tlb_ok_w;
+            e_probe_w_ok_r <= vipt_probe_w_ok_w;
+            e_is_vga_r     <= vipt_is_vga_w;
+            e_seg_fault_r  <= ex_vipt_seg_fault;
+            e_seg_vec_r    <= ex_vipt_seg_vec;
+            e_seg_herr_r   <= ex_vipt_seg_herr;
+            e_seg_err_r    <= ex_vipt_seg_err;
+            e_phys_r       <= vipt_phys_w;
+            e_leg_probed_r <= 1'b1;
+        end
+    endtask
+
+    // Fanout-split candidate EX clock enables (cuts 201-fanout load_cand_ex~0 node down to <= 65 FFs each!)
+    (* keep *) wire load_cand_dec_w = (ex_state == EX_MSROM_LAT) || (ret_fire && !ex_uop.uop_end) ||
+                                      (!m_to_e_fire && ag_to_e_fire && !iq_any_fault && !iq_is_msrom);
+    (* keep *) wire load_cand_rel_w = (ex_state == EX_MSROM_LAT) || (ret_fire && !ex_uop.uop_end) ||
+                                      (!m_to_e_fire && ag_to_e_fire && !iq_any_fault && !iq_is_msrom);
+    (* keep *) wire load_cand_aux_w = (ex_state == EX_MSROM_LAT) || (ret_fire && !ex_uop.uop_end) ||
+                                      (!m_to_e_fire && ag_to_e_fire && !iq_any_fault && !iq_is_msrom);
+
     // =========================================================================
     // Main Sequential Execution & Pipeline Control FSM
     // =========================================================================
@@ -3703,8 +4437,15 @@ module z486
         if (!reset_n) begin
             for (int i = 0; i < 8; i++) gpr[i] <= 32'd0;
             gpr[2]         <= 32'h0000_0303;
+            pwh0_r         <= 24'd0;
+            pwh1_r         <= 24'd0;
+            lw0_r          <= 32'd0;
+            lw1_r          <= 32'd0;
             EIP            <= 32'h0000_FFF0;
             EFLAGS         <= EFL_FIXED;
+            fres_v_r       <= 1'b0;
+            fres_sz_r      <= 2'd2;
+            fres_r         <= 32'd0;
             CR0            <= 32'h0000_0010;
             CR2            <= 32'd0;
             CR3            <= 32'd0;
@@ -3744,7 +4485,6 @@ module z486
             desc_lo        <= 32'd0;
             desc_hi        <= 32'd0;
             desc_lin_addr  <= 32'd0;
-            fault_err_r    <= 16'd0;
             prot_alt       <= 1'b0;
             prot_alt2      <= 1'b0;
             inhibit_irq    <= 1'b0;
@@ -3766,81 +4506,94 @@ module z486
             ex_mar             <= '0;
             ex_ea_ctl          <= '0;
             ex_uop             <= '0;
-            ex_bits_base_r     <= 7'd32;
-            ex_sz_r            <= 2'd2;
-            ex_wb_sz_r         <= 2'd2;
-            ex_sa_sz_r         <= 2'd2;
-            ex_sa_gpr_r        <= 1'b0;
-            ex_sa_hi8_r        <= 1'b0;
+            ex_dec_r           <= z486_uop_dec_rst_fn();
             ex_sa_idx_r        <= 3'd0;
-            ex_sa_sidx_r       <= 3'd0;
-            ex_sa_sel_r        <= 3'd2;
-            ex_sa_sub_r        <= 3'd0;
-            ex_sb_gpr_r        <= 1'b0;
-            ex_sb_hi8_r        <= 1'b0;
-            ex_sb_idx_r        <= 3'd0;
-            ex_sb_sel_r        <= 2'd1;
-            ex_sb_sub_r        <= 3'd0;
-            ex_bytes_r           <= 4'd4;
-            ex_vipt_bytes_r      <= 4'd4;
-            ex_is_x87_prep_st_r  <= 1'b0;
-            ex_wb_non_ptr_mask_r <= 8'd0;
-            ex_is_latch_wb_r     <= 1'b0;
-            ex_is_fast_shift_r   <= 1'b0;
-            ex_is_eu2_op_r       <= 1'b0;
-            ex_is_pm_op_r        <= 1'b0;
-            ex_is_multi_ex_r     <= 1'b0;
-            ex_has_sec_wr_r      <= 1'b0;
-            ex_is_br_op_r        <= 1'b0;
-            ex_seg_or_sys_op_r   <= 1'b0;
-            ex_fsh_use_cl_r      <= 1'b0;
-            ex_fsh_right_r       <= 1'b0;
-            ex_fsh_rot_r         <= 1'b0;
-            ex_fsh_shxd_r        <= 1'b0;
-            ex_fsh_sar_r         <= 1'b0;
-            ex_fsh_imm_cnt_r     <= 5'd0;
-            ex_fsh_hi_sel_r      <= 2'd0;
-            ex_fsh_lo_sel_r      <= 2'd0;
-            ex_fsh_gmask_r       <= 8'd0;
-            ex_pri_wb_gmask_r    <= 8'd0;
-            ex_eff_op_r        <= OP_NOP;
-            ex_alu_is_sub_r    <= 1'b0;
-            ex_alu_use_cf_r    <= 1'b0;
-            ex_is_cmpxchg_r    <= 1'b0;
+            ex_next_eip_raw_r  <= 32'h0000_FFF0;
+            ex_cs_meip_blk_r   <= 27'h7FF_FFFF;
+            cs_limit_max_r     <= 1'b0;
+            cs_limit_ge64k_r   <= 1'b1;
+            ex_vipt_bytes_r    <= 4'd4;
+            ex_dst_pwh0_r      <= 24'd0;
             ex_in_msrom        <= 1'b0;
             ex_first_uop       <= 1'b0;
             cur_uip            <= 11'd0;
             call_uip           <= 11'd0;
             ex_pred_taken      <= 1'b0;
             ex_pred_ctr        <= 2'd1;
+            ex_pred_pht_idx    <= 12'd0;
             ex_pred_tgt        <= 32'd0;
+            ex_rsb_sp          <= 2'd0;
+            ex_rsb_cnt         <= 3'd0;
             ex_vipt_launched   <= 1'b0;
             ex_vipt_match_r    <= 1'b0;
             use_ms_cand_r      <= 1'b0;
             ex_mem_off_r       <= 32'd0;
             ex_mem_lin_r       <= 32'd0;
-            ex_eff_seg_r       <= 3'd0;
             ex_vipt_seg_r      <= 3'd0;
             ex_vipt_ssel_hi_r  <= 14'd0;
             ex_vipt_sflags_r   <= 16'd0;
             ex_vipt_slim_raw_r <= 20'h0FFFF;
-            ex_vipt_end_off_r  <= 33'd0;
-            ex_is_load_mem_r     <= 1'b0;
-            ex_is_pure_load_r    <= 1'b0;
-            ex_pure_load_gmask_r <= 8'd0;
-            ex_dst_hi8_r         <= 1'b0;
-            ex_load_fmt_r        <= 3'd0;
-            ex_seg_lin_r       <= 1'b0;
-            ex_adv_esi_r       <= 1'b0;
-            ex_adv_edi_r       <= 1'b0;
+            ex_sp_delta_r      <= 6'sd0;
             mem_val_r          <= 32'd0;
+            pri_br_tgt_eq_r    <= 1'b0;
+            m_valid_r          <= 1'b0;
+            m_first_cyc_r      <= 1'b0;
+            m_vipt_match_r     <= 1'b0;
+            m_r                <= '0;
+            m_lat_valid_r      <= 1'b0;
+            m_lat_reprobe_r    <= 1'b0;
+            m_lat_ld_ok_r      <= 1'b0;
+            m_lat_st_tlb_ok_r  <= 1'b0;
+            m_lat_st_vga_ok_r  <= 1'b0;
+            m_lat_rd_tlb_ok_r  <= 1'b0;
+            m_lat_probe_w_ok_r <= 1'b0;
+            m_lat_is_vga_r     <= 1'b0;
+            m_lat_seg_fault_r  <= 1'b0;
+            m_lat_seg_herr_r   <= 1'b0;
+            m_lat_seg_vec_r    <= 8'd0;
+            m_lat_seg_err_r    <= 16'd0;
+            m_lat_phys_r       <= 32'd0;
+            m_lat_rdata_r      <= 32'd0;
+            e_from_m_r         <= 1'b0;
+            e_leg_probed_r     <= 1'b0;
+            e_ld_ok_r          <= 1'b0;
+            e_st_tlb_ok_r      <= 1'b0;
+            e_st_vga_ok_r      <= 1'b0;
+            e_rd_tlb_ok_r      <= 1'b0;
+            e_probe_w_ok_r     <= 1'b0;
+            e_is_vga_r         <= 1'b0;
+            e_seg_fault_r      <= 1'b0;
+            e_seg_herr_r       <= 1'b0;
+            e_seg_vec_r        <= 8'd0;
+            e_seg_err_r        <= 16'd0;
+            e_phys_r           <= 32'd0;
+            rep_es_valid_r     <= 1'b0;
+            rep_es_is_vga_r    <= 1'b0;
+            rep_es_c12_r       <= 1'b0;
+            rep_es_off_hi_r    <= 20'd0;
+            rep_es_lin_hi_r    <= 20'd0;
+            rep_es_pfn_r       <= 20'd0;
+            rep_ds_valid_r     <= 1'b0;
+            rep_pipe_r         <= 1'b0;
+            rep_ds_off_hi_r      <= 20'd0;
+            rep_ds_lin_hi_r      <= 20'd0;
+            rep_ds_next_lin_lo_r <= 13'd0;
+            rep_ds_next_off_lo_r <= 13'd0;
+            rep_ds_pfn_r         <= 20'd0;
+            ss_wr_valid_r      <= 1'b0;
+            ss_wr_is_vga_r     <= 1'b0;
+            ss_wr_c12_r        <= 1'b0;
+            ss_wr_off_hi_r     <= 20'd0;
+            ss_wr_pfn_r        <= 20'd0;
             pri_res_r          <= 32'd0;
             pri_store_r        <= 32'd0;
+            ex_sec_from_mem_r  <= 1'b0;
             pri_sup_wb_r       <= 1'b0;
             pri_br_res_r       <= 1'b0;
             pri_br_taken_r     <= 1'b0;
             pri_br_tgt_r       <= 32'd0;
             pri_efl_r          <= EFL_FIXED;
+            pri_upd_szp_r      <= 1'b0;
             pri_br_ind_r       <= 1'b0;
             pri_force_flush_r  <= 1'b0;
             pri_halted_next_r  <= 1'b0;
@@ -3871,13 +4624,19 @@ module z486
             skid_valid         <= 1'b0;
             skid_mar           <= '0;
             skid_ea_ctl        <= '0;
+            skid_fast_amode    <= ADDR_EA;
+            skid_fast_is_push  <= 1'b0;
+            skid_fast_is_leave <= 1'b0;
             skid_macro_eip     <= 32'd0;
             skid_fetch_fkind   <= 2'd0;
             skid_fetch_pflin   <= 32'd0;
             skid_fetch_pfcode  <= 3'd0;
             skid_pred_taken    <= 1'b0;
             skid_pred_ctr      <= 2'd1;
+            skid_pred_pht_idx  <= 12'd0;
             skid_pred_tgt      <= 32'd0;
+            skid_rsb_sp        <= 2'd0;
+            skid_rsb_cnt       <= 3'd0;
             skid_uop_raw       <= 80'd0;
             skid_disp_attr     <= 6'd0;
             skid_rep_slot      <= 3'd0;
@@ -3901,11 +4660,16 @@ module z486
             pm_eerr_r          <= 16'd0;
             ex_flush_v_r       <= 1'b0;
             ex_flush_wd_r      <= 1'b0;
+            ex_flush_rsb_keep_r <= 1'b0;
+            ex_flush_rsb_sp_r  <= 2'd0;
+            ex_flush_rsb_cnt_r <= 3'd0;
             ex_flush_eip_r     <= 32'h0000_FFF0;
             ex_br_v_r          <= 1'b0;
             ex_br_tk_r         <= 1'b0;
             ex_br_ind_r        <= 1'b0;
+            ex_br_cond_r       <= 1'b0;
             ex_br_ctr_r        <= 2'd1;
+            ex_br_pht_idx_r    <= 12'd0;
             ex_br_eip_r        <= 32'd0;
             ex_br_tgt_r        <= 32'd0;
             tlb_fa_r           <= 1'b0;
@@ -3927,22 +4691,34 @@ module z486
             dpi_uop_fvec       <= 8'd0;
             dpi_insn_valid     <= 1'b0;
         end else begin
-            logic do_dispatch_non_retire;
-            logic load_cand_ex, load_sec_vipt;
+            logic do_dispatch_non_retire, rep_ds_keep_c, rep_ds_page_ok_c;
+            logic [12:0] rep_ds_lin_lo_nxt_c, rep_ds_off_lo_nxt_c;
+            logic load_cand_ex, load_cand_ex_addr, load_m_to_ex, load_ag_to_ex, load_ag_to_m, load_sec_vipt;
             logic [3:0] auth_mode;
             logic [2:0] pri_mode;
+            logic [1:0] mem_val_mode;
             do_dispatch_non_retire = 1'b0;
+            rep_ds_keep_c          = rep_ds_valid_r && !dr7_any_en_r && rep_active && !ex_flush_v_r;
+            rep_ds_lin_lo_nxt_c    = rep_ds_next_lin_lo_r;
+            rep_ds_off_lo_nxt_c    = rep_ds_next_off_lo_r;
+            rep_ds_page_ok_c       = 1'b0;
             load_cand_ex           = 1'b0;
+            load_cand_ex_addr      = 1'b0;
+            load_m_to_ex           = 1'b0;
+            load_ag_to_ex          = 1'b0;
+            load_ag_to_m           = 1'b0;
             load_sec_vipt          = 1'b0;
             auth_mode              = 4'd0;
             pri_mode               = 3'd0;
+            mem_val_mode           = 2'd0;
 
             x87_start_r      <= 1'b0;
             pm_suop_r        <= 1'b0;
             pm_sexc_r        <= 1'b0;
             pm_sirq_r        <= 1'b0;
-            ex_flush_v_r     <= 1'b0;
-            ex_flush_wd_r    <= 1'b0;
+            ex_flush_v_r        <= 1'b0;
+            ex_flush_wd_r       <= 1'b0;
+            ex_flush_rsb_keep_r <= 1'b0;
             ex_br_v_r        <= 1'b0;
             tlb_fa_r         <= 1'b0;
             tlb_ip_r         <= 1'b0;
@@ -3958,47 +4734,134 @@ module z486
 
             if (nmi && !nmi_prev) nmi_latched <= 1'b1;
             nmi_prev <= nmi;
-            if (smc_hit) smc_pending_r <= 1'b1;
+            if (smc_hit_all) smc_pending_r <= 1'b1;
             if (mmu_auth_cr2_we) CR2 <= mmu_auth_cr2_val;
-            dr7_any_en_r <= (DR7[7:0] != 8'd0);
+            dr7_any_en_r   <= (DR7[7:0] != 8'd0);
+            cs_limit_max_r   <= segs[ZSEG_CS].flags[6] && (segs[ZSEG_CS].limit_raw == 20'hFFFFF);
+            cs_limit_ge64k_r <= segs[ZSEG_CS].flags[6] || (&segs[ZSEG_CS].limit_raw[15:0]);
+            if (tlb_flush_all || tlb_invlpg_valid || (ex_state == EX_PM_WAIT) || ex_seg_or_sys_op_r ||
+                (ex_uop.op == OP_SEG_LOAD_RM) || (ex_uop.op == OP_FLAGS_CTL) || (ex_uop.op == OP_SYS_OP)) begin
+                ss_wr_valid_r <= 1'b0;
+            end
+            if (!rep_active || ex_flush_v_r) begin
+                rep_es_valid_r <= 1'b0;
+                rep_ds_valid_r <= 1'b0;
+                rep_pipe_r     <= 1'b0;
+            end
 
-            // 1-Entry Fall-Through D2 Skid Queue Update (data loads without d2_can_take CE cone!)
+            // 1-Entry Fall-Through D2 Skid Queue Update & Stage-M Hold / Reprobe Tracking
             if (ex_flush_v_r) begin
                 skid_valid    <= 1'b0;
                 bp_chk_done_r <= 1'b0;
-            end else if (!skid_valid) begin
-                if (d2_valid) begin
-                    skid_mar          <= d2_mar;
-                    skid_ea_ctl       <= d2_ea_ctl_in;
-                    skid_macro_eip    <= d2_macro_eip;
-                    skid_fetch_fkind  <= d2_fetch_fkind;
-                    skid_fetch_pflin  <= d2_fetch_pflin;
-                    skid_fetch_pfcode <= d2_fetch_pfcode;
-                    skid_pred_taken   <= d2_pred_taken;
-                    skid_pred_ctr     <= d2_pred_ctr;
-                    skid_pred_tgt     <= d2_pred_tgt;
-                    skid_uop_raw      <= d2_uop_raw_in;
-                    skid_disp_attr    <= d2_disp_attr_in;
-                    skid_rep_slot     <= d2_rep_slot_in;
-                    skid_is_rep_str   <= d2_is_rep_str_in;
-                    skid_is_msrom     <= d2_is_msrom_in;
-                    skid_addr_gmask   <= d2_addr_gmask_in;
-                    if (!d2_can_take) skid_valid <= 1'b1;
+                m_valid_r     <= 1'b0;
+                m_first_cyc_r <= 1'b0;
+            end else begin
+                if (!skid_valid) begin
+                    if (d2_valid) begin
+                        skid_mar          <= d2_mar;
+                        skid_ea_ctl       <= d2_ea_ctl_in;
+                        skid_fast_amode   <= d2_fast_amode_in;
+                        skid_fast_is_push <= d2_fast_is_push_in;
+                        skid_fast_is_leave<= d2_fast_is_leave_in;
+                        skid_macro_eip    <= d2_macro_eip;
+                        skid_fetch_fkind  <= d2_fetch_fkind;
+                        skid_fetch_pflin  <= d2_fetch_pflin;
+                        skid_fetch_pfcode <= d2_fetch_pfcode;
+                        skid_pred_taken   <= d2_pred_taken;
+                        skid_pred_ctr     <= d2_pred_ctr;
+                        skid_pred_pht_idx <= d2_pred_pht_idx;
+                        skid_pred_tgt     <= d2_pred_tgt;
+                        skid_rsb_sp       <= d2_rsb_sp;
+                        skid_rsb_cnt      <= d2_rsb_cnt;
+                        skid_uop_raw      <= d2_uop_raw_in;
+                        skid_disp_attr    <= d2_disp_attr_in;
+                        skid_rep_slot     <= d2_rep_slot_in;
+                        skid_is_rep_str   <= d2_is_rep_str_in;
+                        skid_is_msrom     <= d2_is_msrom_in;
+                        skid_addr_gmask   <= d2_addr_gmask_in;
+                        if (!d2_can_take) skid_valid <= 1'b1;
+                    end
+                end else if (d2_can_take) begin
+                    skid_valid <= 1'b0;
                 end
-            end else if (d2_can_take) begin
-                skid_valid <= 1'b0;
+
+                if (ag_to_m_fire) begin
+                    load_ag_to_m = 1'b1;
+                end else if (m_to_e_fire) begin
+                    m_valid_r     <= 1'b0;
+                    m_first_cyc_r <= 1'b0;
+                end else if (m_valid_r) begin
+                    if (m_need_reprobe && d2_preread_is_m && d2_vipt_ready) begin
+                        m_first_cyc_r   <= 1'b1;
+                        m_vipt_match_r  <= 1'b1;
+                        m_lat_reprobe_r <= 1'b0;
+                    end else if (vipt_owner_is_m) begin
+                        m_first_cyc_r <= 1'b0;
+                        if (e_m_raw_stall || ((smc_wr_valid || snoop_valid) && m_is_ld_or_rmw)) begin
+                            m_lat_valid_r   <= 1'b0;
+                            m_lat_reprobe_r <= 1'b1;
+                        end else begin
+                            m_lat_valid_r      <= 1'b1;
+                            m_lat_ld_ok_r      <= m_raw_ld_hit;
+                            m_lat_rdata_r      <= m_raw_rdata;
+                            m_lat_st_tlb_ok_r  <= m_raw_st_tlb_ok;
+                            m_lat_st_vga_ok_r  <= m_raw_st_vga_ok;
+                            m_lat_rd_tlb_ok_r  <= m_raw_rd_tlb_ok;
+                            m_lat_probe_w_ok_r <= m_raw_probe_ok;
+                            m_lat_is_vga_r     <= m_raw_is_vga;
+                            m_lat_seg_fault_r  <= m_raw_seg_fault;
+                            m_lat_seg_vec_r    <= ex_vipt_seg_vec;
+                            m_lat_seg_herr_r   <= ex_vipt_seg_herr;
+                            m_lat_seg_err_r    <= ex_vipt_seg_err;
+                            m_lat_phys_r       <= m_raw_phys;
+                        end
+                    end else if ((smc_wr_valid || snoop_valid) && m_is_ld_or_rmw) begin
+                        m_lat_ld_ok_r   <= 1'b0;
+                        m_lat_reprobe_r <= 1'b1;
+                    end
+                end
             end
 
-            // Single unified GPR update port (dedicated per-GPR clock enable!)
+            // 1-Cycle Delayed GPR (`lw0_r`/`lw1_r` -> `gpr[0..7]`) & Lazy Flag (`fres_r` -> `EFLAGS`) Self-Commit!
             for (int i = 0; i < 8; i++) begin
-                if (gpr_we[i]) gpr[i] <= gpr_cand[i];
+                if (pm_gpr_mod[i]) begin
+                    gpr[i] <= pm_gpr_val_c[i];
+                end else if (ret_fire && ptr_mod[i]) begin
+                    gpr[i] <= ptr_val_c[i];
+                end else begin
+                    if (pwh0_r[3*i+0])      gpr[i][7:0]   <= lw0_r[7:0];
+                    else if (pwh1_r[3*i+0]) gpr[i][7:0]   <= lw1_r[7:0];
+                    if (pwh0_r[3*i+1])      gpr[i][15:8]  <= lw0_r[15:8];
+                    else if (pwh1_r[3*i+1]) gpr[i][15:8]  <= lw1_r[15:8];
+                    if (pwh0_r[3*i+2])      gpr[i][31:16] <= lw0_r[31:16];
+                    else if (pwh1_r[3*i+2]) gpr[i][31:16] <= lw1_r[31:16];
+                end
             end
+            if (ex_state == EX_PM_WAIT && (pm_wb_rollback_ptrs || pm_wb_gpr_we)) begin
+                pwh0_r <= 24'd0;
+                pwh1_r <= 24'd0;
+            end else begin
+                pwh0_r <= pwh0_next_c;
+                pwh1_r <= pwh1_next_c;
+            end
+            lw0_r <= lw0_next_c;
+            lw1_r <= lw1_next_c;
+
+            if (fres_v_r) begin
+                EFLAGS   <= eflags_arch;
+                fres_v_r <= 1'b0;
+            end
+            fres_sz_r <= ex_sz_r;
+            fres_r    <= fres_next_c;
 
             // Apply PM engine atomic writebacks whenever EX_PM_WAIT is active
             if (ex_state == EX_PM_WAIT) begin
                 if (pm_wb_cpl_we)  cpl    <= pm_wb_cpl;
                 if (pm_wb_eip_we)  EIP    <= pm_wb_eip;
-                if (pm_wb_efl_we)  EFLAGS <= pm_wb_efl;
+                if (pm_wb_efl_we) begin
+                    EFLAGS   <= pm_wb_efl;
+                    fres_v_r <= 1'b0;
+                end
                 if (pm_wb_cr0_ts)  CR0[3] <= 1'b1;
                 if (pm_wb_cr3_we)  CR3    <= pm_wb_cr3;
                 if (pm_wb_dr6_we)  DR6    <= DR6 | 32'h0000_8000;
@@ -4035,14 +4898,18 @@ module z486
             case (ex_state)
                 EX_IDLE: begin
                     if (ex_flush_v_r) begin
-                        // Allow 1 cycle for flush to clear D1/D2
+                        // Allow 1 cycle for flush to clear D1/D2/M
                     end else if (boundary_nmi) begin
                         bp_chk_done_r    <= 1'b0;
+                        m_valid_r        <= 1'b0;
+                        m_first_cyc_r    <= 1'b0;
+                        e_from_m_r       <= 1'b0;
+                        e_leg_probed_r   <= 1'b0;
                         halted           <= 1'b0;
                         nmi_latched      <= 1'b0;
                         nmi_blocked      <= 1'b1;
                         macro_eip        <= EIP;
-                        esp0             <= gpr[4];
+                        esp0             <= gm[4];
                         pm_sirq_r        <= 1'b1;
                         pm_ivec_r        <= 8'd2;
                         pm_wait_mode_r   <= 2'd3;
@@ -4051,89 +4918,49 @@ module z486
                         ex_state         <= EX_PM_WAIT;
                     end else if (boundary_irq) begin
                         bp_chk_done_r   <= 1'b0;
+                        m_valid_r       <= 1'b0;
+                        m_first_cyc_r   <= 1'b0;
+                        e_from_m_r      <= 1'b0;
+                        e_leg_probed_r  <= 1'b0;
                         halted          <= 1'b0;
                         macro_eip       <= EIP;
-                        esp0            <= gpr[4];
+                        esp0            <= gm[4];
                         auth_mode       = 4'd1;
                         ex_state        <= EX_INTA_WAIT;
-                    end else if (can_accept_d2_ctl) begin
-                        bp_chk_done_r      <= 1'b0;
-                        macro_eip          <= iq_macro_eip;
-                        EIP                <= iq_macro_eip;
-                        esp0               <= gpr[4];
-                        esi0               <= gpr[6];
-                        edi0               <= gpr[7];
-                        ecx0               <= gpr[1];
-                        trap_armed         <= EFLAGS[EFL_BIT_TF] && !inhibit_tf;
-                        inhibit_irq        <= 1'b0;
-                        inhibit_tf         <= 1'b0;
-                        branched_this_insn <= 1'b0;
-                        rep_active         <= 1'b0;
-                        ex_need_cs_flush_r <= 1'b0;
-                        dbg_dclr_r         <= 1'b1;
-                        ex_mar             <= iq_mar;
-                        ex_ea_ctl          <= iq_ea_ctl;
-                        ex_pred_taken      <= iq_pred_taken;
-                        ex_pred_ctr        <= iq_pred_ctr;
-                        ex_pred_tgt        <= iq_pred_tgt;
-                        i_issue            <= 1'b1;
-
-                        if (iq_any_fault) begin
-                            if (iq_bp_fault) begin
-                                DR6                <= DR6 | {28'd0, iq_bp_hit_m};
-                                EFLAGS[EFL_BIT_RF] <= 1'b1;
-                            end
-                            if (iq_fault_cr2_we) CR2 <= iq_fault_cr2_val;
-                            start_fault_task(iq_fault_vec, iq_fault_herr, iq_fault_err);
-                        end else begin
-                            if ((iq_disp_attr & DISP_FLAG_INHIBIT) != 6'd0) begin
-                                inhibit_irq <= 1'b1;
-                                inhibit_tf  <= 1'b1;
-                            end
-                            if (iq_is_msrom) begin
-                                rep_active    <= iq_is_rep_str;
-                                ex_in_msrom   <= 1'b1;
-                                ex_first_uop  <= 1'b1;
-                                cur_uip       <= iq_msrom_entry;
-                                use_ms_cand_r <= 1'b1;
-                                ex_state      <= EX_MSROM_LAT;
-                            end else begin
-                                ex_in_msrom      <= 1'b0;
-                                ex_first_uop     <= 1'b1;
-                                ex_vipt_launched <= 1'b0;
-                                ex_vipt_match_r  <= d2_vipt_preread;
-                                use_ms_cand_r    <= !iq_uop.uop_end;
-                                cur_uip          <= 11'd0;
-                                ex_uop           <= iq_uop;
-                                load_cand_ex     = 1'b1;
-                                ex_state         <= EX_RUN;
-                            end
-                        end
+                    end else if (m_to_e_fire) begin
+                        bp_chk_done_r <= 1'b0;
+                    end else if (ag_to_e_fire) begin
+                        bp_chk_done_r <= 1'b0;
                     end else if (!ex_flush_v_r && !halted && !throttle_hold &&
                                  !(single_step && dbg_first_done) && !boundary_int &&
-                                 iq_valid && bp_chk_req && !bp_chk_done_r) begin
+                                 !m_valid_r && iq_valid && bp_chk_req && !bp_chk_done_r) begin
                         bp_chk_lin_r  <= segs[ZSEG_CS].base + iq_macro_eip;
                         bp_chk_done_r <= 1'b1;
                     end
                 end
 
                 EX_MSROM_ADDR: begin
-                    use_ms_cand_r <= 1'b1;
-                    ex_state      <= EX_MSROM_LAT;
+                    e_from_m_r     <= 1'b0;
+                    e_leg_probed_r <= 1'b0;
+                    use_ms_cand_r  <= 1'b1;
+                    ex_state       <= EX_MSROM_LAT;
                 end
 
                 EX_MSROM_LAT: begin
                     if (ex_first_uop) begin
-                        esp0 <= gpr[4];
-                        esi0 <= gpr[6];
-                        edi0 <= gpr[7];
-                        ecx0 <= gpr[1];
+                        esp0 <= gm[4];
+                        esi0 <= gm[6];
+                        edi0 <= gm[7];
+                        ecx0 <= gm[1];
                     end
+                    e_from_m_r       <= 1'b0;
+                    e_leg_probed_r   <= !uop_uses_vipt_fn(ms_uop_a);
                     ex_vipt_launched <= 1'b0;
                     ex_vipt_match_r  <= d2_vipt_preread;
                     use_ms_cand_r    <= !ms_uop_a.uop_end;
                     ex_uop           <= ms_uop_a;
-                    load_cand_ex     = 1'b1;
+                    load_cand_ex      = 1'b1;
+                    load_cand_ex_addr = 1'b1;
                     ex_state         <= EX_RUN;
                 end
 
@@ -4141,25 +4968,28 @@ module z486
                     if (ex_first_uop) begin
                         i_first      <= 1'b1;
                         ex_first_uop <= 1'b0;
-                        esp0         <= gpr[4];
-                        esi0         <= gpr[6];
-                        edi0         <= gpr[7];
-                        ecx0         <= gpr[1];
+                        esp0         <= gm[4];
+                        esi0         <= gm[6];
+                        edi0         <= gm[7];
+                        ecx0         <= gm[1];
                     end
 
                     if (x87_need_pre && x87_pre_noop_skip) begin
                         logic [31:0] ne_n;
                         ne_n = cur_cs32_now ? cur_next_eip_raw : {16'd0, cur_next_eip_raw[15:0]};
-                        EIP                <= ne_n;
-                        EFLAGS[EFL_BIT_RF] <= 1'b0;
-                        dbg_first_done     <= 1'b1;
-                        debug_ip           <= ne_n;
-                        dpi_uop_valid      <= 1'b1;
-                        dpi_uop_uip        <= cur_uip;
-                        dpi_uop_end        <= 1'b1;
-                        dpi_insn_valid     <= 1'b1;
-                        use_ms_cand_r      <= 1'b0;
-                        ex_state           <= EX_IDLE;
+                        EIP            <= ne_n;
+                        EFLAGS         <= eflags_arch & ~(32'd1 << EFL_BIT_RF);
+                        fres_v_r       <= 1'b0;
+                        dbg_first_done <= 1'b1;
+                        debug_ip       <= ne_n;
+                        dpi_uop_valid  <= 1'b1;
+                        dpi_uop_uip    <= cur_uip;
+                        dpi_uop_end    <= 1'b1;
+                        dpi_insn_valid <= 1'b1;
+                        use_ms_cand_r  <= 1'b0;
+                        e_from_m_r     <= 1'b0;
+                        e_leg_probed_r <= 1'b0;
+                        ex_state       <= EX_IDLE;
                     end else if (x87_need_pre && x87_pre_fault) begin
                         start_fault0_task(x87_pre_vec, 1'b0);
                     end else if (x87_need_pre && x87_pre_irq_abort) begin
@@ -4167,42 +4997,73 @@ module z486
                         ex_flush_v_r   <= 1'b1;
                         ex_flush_eip_r <= macro_eip;
                         use_ms_cand_r  <= 1'b0;
+                        m_valid_r      <= 1'b0;
+                        m_first_cyc_r  <= 1'b0;
+                        load_ag_to_m   = 1'b0;
+                        e_from_m_r     <= 1'b0;
+                        e_leg_probed_r <= 1'b0;
                         ex_state       <= EX_IDLE;
                     end else if (x87_need_pre && !x87_pre_ready) begin
                         // Hold in EX_RUN until x87 settles
-                    end else if (cur_is_load_mem) begin
-                        if (ex_vipt_seg_fault) begin
-                            start_fault_task(ex_vipt_seg_vec, ex_vipt_seg_herr, ex_vipt_seg_err);
-                        end else if (ex_replay_vipt) begin
-                            ex_vipt_launched <= 1'b1;
-                            ex_vipt_match_r  <= 1'b1;
-                        end else if (ex_vipt_hit) begin
-                            if (cur_is_pure_load) begin
-                                // 1-cycle pure load retires via unified ret_fire commit block
-                            end else if (cur_is_load_to_sec) begin
-                                pri_mode      = 3'd1;
-                                load_sec_vipt = 1'b1;
-                                ex_state      <= EX_SEC_WR;
-                            end else begin
-                                mem_val_r <= fmt_mem_val_fn(ex_vipt_rdata, ex_uop.mem_op, ex_sz_r);
-                                ex_state  <= EX_EXEC_CORE;
+                    end else if (cur_is_load_mem || cur_is_rmw) begin
+                        if (!e_vipt_ok) begin
+                            if (ex_replay_vipt) begin
+                                ex_vipt_launched <= 1'b1;
+                                ex_vipt_match_r  <= 1'b1;
+                            end else if (!vipt_owner_is_m) begin
+                                // Set mem_val_mode and pri_mode unconditionally on REP MOVS load_to_sec to keep ex_vipt_hit off 180+ FFs' ena!
+                                mem_val_mode = 2'd1;
+                                if (cur_is_load_to_sec && rep_active && (ex_uop.sec_op == SEC_ST_EDI)) begin
+                                    pri_mode = 3'd7;
+                                end
+                                if (cur_is_load_to_sec && rep_active && (ex_uop.sec_op == SEC_ST_EDI) && ex_vipt_hit) begin
+                                    rep_ds_keep_c        = 1'b0;
+                                    rep_ds_valid_r  <= !ex_vipt_seg_fault && !vipt_is_vga_w && !dr7_any_en_r &&
+                                                       !ex_vipt_sflags_r[14] &&
+                                                       (ex_vipt_sflags_r[6] || (ex_vipt_slim_raw_r[11:0] == 12'hFFF)) &&
+                                                       !(CR0[18] && EFLAGS[EFL_BIT_AC] && (cpl == 2'd3));
+                                    rep_ds_off_hi_r      <= cur_mem_off[31:12];
+                                    rep_ds_lin_hi_r      <= cur_mem_lin[31:12];
+                                    rep_ds_lin_lo_nxt_c   = {1'b0, cur_mem_lin[11:0]} + {9'd0, cur_bytes};
+                                    rep_ds_off_lo_nxt_c   = {1'b0, cur_mem_off[11:0]} + {9'd0, cur_bytes};
+                                    rep_ds_next_lin_lo_r <= rep_ds_lin_lo_nxt_c;
+                                    rep_ds_next_off_lo_r <= rep_ds_off_lo_nxt_c;
+                                    rep_ds_pfn_r         <= vipt_phys_w[31:12];
+                                    load_sec_vipt   = 1'b1;
+                                    e_from_m_r      <= 1'b0;
+                                    e_leg_probed_r  <= 1'b0;
+                                    ex_state        <= EX_SEC_WR;
+                                end else begin
+                                    latch_leg_vipt_probe_task();
+                                end
+                            end
+                        end else if (e_seg_fault_r) begin
+                            start_fault_task(e_seg_vec_r, e_seg_herr_r, e_seg_err_r);
+                        end else if (e_ld_ok_r) begin
+                            if (cur_is_load_to_sec) begin
+                                if ((cur_mem_lin[31:12] != rep_ds_lin_hi_r) || (cur_mem_off[31:12] != rep_ds_off_hi_r)) begin
+                                    rep_ds_valid_r <= 1'b0;
+                                    rep_ds_keep_c   = 1'b0;
+                                end
+                                rep_ds_lin_lo_nxt_c   = {1'b0, cur_mem_lin[11:0]} + {9'd0, cur_bytes};
+                                rep_ds_off_lo_nxt_c   = {1'b0, cur_mem_off[11:0]} + {9'd0, cur_bytes};
+                                rep_ds_next_lin_lo_r <= rep_ds_lin_lo_nxt_c;
+                                rep_ds_next_off_lo_r <= rep_ds_off_lo_nxt_c;
+                                pri_mode       = 3'd1;
+                                load_sec_vipt  = 1'b1;
+                                e_from_m_r     <= 1'b0;
+                                e_leg_probed_r <= 1'b0;
+                                ex_state       <= EX_SEC_WR;
+                            end else if (!cur_is_pure_load) begin
+                                ex_state <= EX_EXEC_CORE;
                             end
                         end else begin
+                            if (cur_is_rmw) begin
+                                e_from_m_r     <= 1'b0;
+                                e_leg_probed_r <= 1'b0;
+                            end
                             auth_mode = 4'd2;
                             ex_state  <= EX_AUTH_RD;
-                        end
-                    end else if (cur_is_rmw) begin
-                        if (ex_vipt_seg_fault) begin
-                            start_fault_task(ex_vipt_seg_vec, ex_vipt_seg_herr, ex_vipt_seg_err);
-                        end else if (ex_replay_vipt) begin
-                            ex_vipt_launched <= 1'b1;
-                            ex_vipt_match_r  <= 1'b1;
-                        end else if (ex_vipt_hit) begin
-                            mem_val_r <= ex_vipt_rdata;
-                            ex_state  <= EX_EXEC_CORE;
-                        end else begin
-                            auth_mode = 4'd3;
-                            ex_state  <= EX_RMW_PROBE;
                         end
                     end else if (cur_is_probe_w) begin
                         auth_mode = 4'd3;
@@ -4210,10 +5071,16 @@ module z486
                     end else if (cur_is_io_mem) begin
                         auth_mode = 4'd4;
                         ex_state  <= EX_AUTH_RD;
-                    end else if (ret_fire) begin
-                        // Fast-path retire handled in unified ret_fire commit block
-                    end else begin
+                    end else if ((ex_is_x87_prep_st_r || (cur_is_store_mem && !ex_run_st_fault && !cur_is_multi_ex && !cur_is_latch_wb)) && !e_vipt_ok) begin
+                        if (!vipt_owner_is_m) latch_leg_vipt_probe_task();
+                    end else if ((cur_is_multi_ex && !(x87_fast_reg_fire || x87_fast_fnstsw_fire)) ||
+                                 cur_is_latch_wb ||
+                                 (cur_is_store_mem && !ex_run_st_fault && !(e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w && !ex_has_sec_wr_r)) ||
+                                 (!cur_is_store_mem && ex_has_sec_wr_r)) begin
                         do_dispatch_non_retire = 1'b1;
+                    end else if (fast_gp_fault_c) begin
+                        load_ag_to_m = 1'b0;
+                        start_fault0_task(8'd13, 1'b1);
                     end
                 end
 
@@ -4233,13 +5100,16 @@ module z486
                     if (mmu_auth_done) begin
                         ex_auth_req_r <= 1'b0;
                         if (mmu_auth_fault) begin
+                            load_ag_to_m = 1'b0;
                             start_fault_task(mmu_auth_fvec, mmu_auth_fherr, mmu_auth_ferr);
                         end else if (!cur_is_pure_load) begin
-                            mem_val_r <= fmt_mem_val_fn(mmu_auth_rdata64[31:0], ex_uop.mem_op, ex_sz_r);
+                            mem_val_mode = 2'd2;
                             if (ex_uop.mem_op == MEM_IO_RD) begin
-                                ex_sa_gpr_r  <= 1'b0;
-                                ex_sa_sel_r  <= 3'd1;
-                                ex_uop.src_a <= REG_MEM_VAL;
+                                ex_dec_r.sa_gpr  <= 1'b0;
+                                ex_dec_r.sa_mem  <= 1'b1;
+                                ex_dec_r.sa_meip <= 1'b0;
+                                ex_dec_r.sa_sel  <= 3'd1;
+                                ex_uop.src_a     <= REG_MEM_VAL;
                             end
                             ex_state  <= EX_EXEC_CORE;
                         end
@@ -4247,8 +5117,25 @@ module z486
                 end
 
                 EX_EXEC_CORE: begin
-                    if (!ret_fire) begin
+                    if (ex_first_uop) begin
+                        i_first      <= 1'b1;
+                        ex_first_uop <= 1'b0;
+                        esp0         <= gm[4];
+                        esi0         <= gm[6];
+                        edi0         <= gm[7];
+                        ecx0         <= gm[1];
+                    end
+                    if (!x87_fast_m32_fire && !cur_is_pure_load && cur_is_store_mem &&
+                        !cur_is_multi_ex && !cur_is_latch_wb && !e_vipt_ok) begin
+                        if (!vipt_owner_is_m) latch_leg_vipt_probe_task();
+                    end else if (!x87_fast_m32_fire && !cur_is_pure_load &&
+                                 (cur_is_multi_ex || cur_is_latch_wb ||
+                                  (cur_is_store_mem && !(e_vipt_ok && !e_seg_fault_r && e_pre_st_hit_w && !ex_has_sec_wr_r)) ||
+                                  (!cur_is_store_mem && ex_has_sec_wr_r))) begin
                         do_dispatch_non_retire = 1'b1;
+                    end else if (!x87_fast_m32_fire && !cur_is_pure_load && fast_gp_fault_c) begin
+                        load_ag_to_m = 1'b0;
+                        start_fault0_task(8'd13, 1'b1);
                     end
                 end
 
@@ -4270,12 +5157,15 @@ module z486
                 EX_SIDE_WAIT: begin
                     if (eu2_done) begin
                         if (eu2_div_fault) begin
+                            load_ag_to_m = 1'b0;
                             start_fault0_task(8'd0, 1'b0);
                         end else begin
                             if (eu2_t0_we) t[0] <= eu2_t0_out;
                             if (cur_is_store_mem) begin
-                                pri_mode = 3'd2;
-                                ex_state <= EX_PRI_WR;
+                                pri_mode       = 3'd2;
+                                e_leg_probed_r <= e_vipt_ok;
+                                e_from_m_r     <= 1'b0;
+                                ex_state       <= EX_PRI_WR;
                             end
                         end
                     end
@@ -4288,8 +5178,14 @@ module z486
                             ex_flush_v_r   <= 1'b1;
                             ex_flush_eip_r <= macro_eip;
                             use_ms_cand_r  <= 1'b0;
+                            m_valid_r      <= 1'b0;
+                            m_first_cyc_r  <= 1'b0;
+                            load_ag_to_m   = 1'b0;
+                            e_from_m_r     <= 1'b0;
+                            e_leg_probed_r <= 1'b0;
                             ex_state       <= EX_IDLE;
                         end else if (x87_fault) begin
+                            load_ag_to_m = 1'b0;
                             start_fault0_task(x87_fvec, 1'b0);
                         end else begin
                             if (x87_t0_we) t[0] <= x87_t0_out;
@@ -4299,8 +5195,10 @@ module z486
                                 t[3] <= x87_t3_out;
                             end
                             if (cur_is_store_mem && !x87_sup_mem_wr) begin
-                                pri_mode = 3'd3;
-                                ex_state <= EX_PRI_WR;
+                                pri_mode       = 3'd3;
+                                e_leg_probed_r <= e_vipt_ok;
+                                e_from_m_r     <= 1'b0;
+                                ex_state       <= EX_PRI_WR;
                             end
                         end
                     end
@@ -4308,18 +5206,26 @@ module z486
 
                 EX_PRI_WR: begin
                     if (pri_fault_r) begin
+                        load_ag_to_m = 1'b0;
                         start_fault0_task(pri_fvec_r, pri_fherr_r);
                     end else if (!cur_is_store_mem) begin
                         if (ex_uop.sec_op == SEC_PUSH || ex_uop.sec_op == SEC_ST_EDI) begin
-                            load_sec_vipt = 1'b1;
-                            ex_state      <= EX_SEC_WR;
+                            load_sec_vipt  = 1'b1;
+                            e_from_m_r     <= 1'b0;
+                            e_leg_probed_r <= 1'b0;
+                            ex_state       <= EX_SEC_WR;
                         end
-                    end else if (ex_vipt_seg_fault) begin
-                        start_fault_task(ex_vipt_seg_vec, ex_vipt_seg_herr, ex_vipt_seg_err);
-                    end else if (ex_vipt_hit) begin
+                    end else if (!e_vipt_ok) begin
+                        if (!vipt_owner_is_m) latch_leg_vipt_probe_task();
+                    end else if (e_seg_fault_r) begin
+                        load_ag_to_m = 1'b0;
+                        start_fault_task(e_seg_vec_r, e_seg_herr_r, e_seg_err_r);
+                    end else if (e_pre_st_hit_w) begin
                         if (ex_uop.sec_op == SEC_PUSH || ex_uop.sec_op == SEC_ST_EDI) begin
-                            load_sec_vipt = 1'b1;
-                            ex_state      <= EX_SEC_WR;
+                            load_sec_vipt  = 1'b1;
+                            e_from_m_r     <= 1'b0;
+                            e_leg_probed_r <= 1'b0;
+                            ex_state       <= EX_SEC_WR;
                         end
                     end else begin
                         auth_mode          = 4'd6;
@@ -4329,9 +5235,41 @@ module z486
                 end
 
                 EX_SEC_WR: begin
-                    if (ex_vipt_seg_fault) begin
-                        start_fault_task(ex_vipt_seg_vec, ex_vipt_seg_herr, ex_vipt_seg_err);
-                    end else if (!ex_vipt_hit) begin
+                    if (!e_vipt_ok) begin
+                        if (!vipt_owner_is_m) begin
+                            latch_leg_vipt_probe_task();
+                            if (rep_active && (ex_uop.sec_op == SEC_ST_EDI)) begin
+                                rep_es_valid_r  <= vipt_probe_w_ok_w && !ex_vipt_seg_fault && !dr7_any_en_r &&
+                                                   !ex_vipt_sflags_r[14] &&
+                                                   (ex_vipt_sflags_r[6] || (ex_vipt_slim_raw_r[11:0] == 12'hFFF));
+                                rep_es_is_vga_r <= vipt_is_vga_w;
+                                rep_es_c12_r    <= (ex_mem_lin_r[11:0] < ex_mem_off_r[11:0]);
+                                rep_es_off_hi_r <= ex_mem_off_r[31:12];
+                                rep_es_lin_hi_r <= ex_mem_lin_r[31:12];
+                                rep_es_pfn_r    <= vipt_phys_w[31:12];
+                                rep_pipe_r      <= rep_ds_keep_c && !rep_ds_next_lin_lo_r[12] && !rep_ds_next_off_lo_r[12] &&
+                                                   (rep_ds_next_off_lo_r[11:3] != 9'h1FF) && !EFLAGS[EFL_BIT_DF] &&
+                                                   d2_vipt_preread && dcache_vipt_probe_accepted;
+                                ex_vipt_match_r <= rep_ds_keep_c && !rep_ds_next_lin_lo_r[12] && !rep_ds_next_off_lo_r[12] &&
+                                                   (rep_ds_next_off_lo_r[11:3] != 9'h1FF) && !EFLAGS[EFL_BIT_DF] &&
+                                                   d2_vipt_preread && dcache_vipt_probe_accepted;
+                            end else if ((ex_uop.sec_op == SEC_PUSH) && !tlb_flush_all && !tlb_invlpg_valid) begin
+                                ss_wr_valid_r   <= vipt_probe_w_ok_w && !ex_vipt_seg_fault && !dr7_any_en_r &&
+                                                   !ex_vipt_sflags_r[14] &&
+                                                   (ex_vipt_sflags_r[6] || (ex_vipt_slim_raw_r[11:0] == 12'hFFF)) &&
+                                                   !(CR0[18] && EFLAGS[EFL_BIT_AC] && (cpl == 2'd3));
+                                ss_wr_is_vga_r  <= vipt_is_vga_w;
+                                ss_wr_c12_r     <= (ex_mem_lin_r[11:0] < ex_mem_off_r[11:0]);
+                                ss_wr_off_hi_r  <= ex_mem_off_r[31:12];
+                                ss_wr_pfn_r     <= vipt_phys_w[31:12];
+                            end
+                        end
+                    end else if (e_seg_fault_r) begin
+                        rep_pipe_r   <= 1'b0;
+                        load_ag_to_m = 1'b0;
+                        start_fault_task(e_seg_vec_r, e_seg_herr_r, e_seg_err_r);
+                    end else if (!e_pre_st_hit_w) begin
+                        rep_pipe_r         <= 1'b0;
                         auth_mode          = 4'd7;
                         ex_sec_is_second_r <= 1'b1;
                         ex_state           <= EX_SEC_WAIT;
@@ -4342,11 +5280,15 @@ module z486
                     if (mmu_auth_done) begin
                         ex_auth_req_r <= 1'b0;
                         if (mmu_auth_fault) begin
+                            load_ag_to_m = 1'b0;
                             start_fault_task(mmu_auth_fvec, mmu_auth_fherr, mmu_auth_ferr);
                         end else begin
                             if (!ex_sec_is_second_r &&
                                 (ex_uop.sec_op == SEC_PUSH || ex_uop.sec_op == SEC_ST_EDI)) begin
-                                load_sec_vipt     = 1'b1;
+                                rep_ds_keep_c      = 1'b0;
+                                load_sec_vipt      = 1'b1;
+                                e_from_m_r        <= 1'b0;
+                                e_leg_probed_r    <= 1'b0;
                                 ex_state          <= EX_SEC_WR;
                             end
                         end
@@ -4355,9 +5297,8 @@ module z486
 
                 EX_PM_WAIT: begin
                     if (pm_done) begin
-                        logic [31:0] pm_eip_now, pm_efl_now;
+                        logic [31:0] pm_eip_now;
                         pm_eip_now = pm_wb_eip_we ? pm_wb_eip : EIP;
-                        pm_efl_now = pm_wb_efl_we ? pm_wb_efl : EFLAGS;
                         if (pm_wait_mode_r != 2'd0 || pm_faulted) begin
                             ex_flush_v_r   <= 1'b1;
                             ex_flush_eip_r <= pm_eip_now;
@@ -4367,14 +5308,21 @@ module z486
                             debug_ip       <= pm_eip_now;
                             if (pm_wait_mode_r == 2'd1 || pm_faulted) dpi_insn_valid <= 1'b1;
                             use_ms_cand_r  <= 1'b0;
+                            m_valid_r      <= 1'b0;
+                            m_first_cyc_r  <= 1'b0;
+                            load_ag_to_m   = 1'b0;
+                            e_from_m_r     <= 1'b0;
+                            e_leg_probed_r <= 1'b0;
                             ex_state       <= EX_IDLE;
                         end else begin
                             if (ex_uop.op == OP_FLAGS_CTL && ex_uop.imm15 == FCTL_IRET_COMMIT) begin
                                 nmi_blocked <= 1'b0;
                             end
                             if (cur_is_store_mem) begin
-                                pri_mode = 3'd4;
-                                ex_state <= EX_PRI_WR;
+                                pri_mode       = 3'd4;
+                                e_from_m_r     <= 1'b0;
+                                e_leg_probed_r <= 1'b0;
+                                ex_state       <= EX_PRI_WR;
                             end
                         end
                     end
@@ -4395,8 +5343,10 @@ module z486
                 EX_WBINVD_DRN: ;
 
                 default: begin
-                    use_ms_cand_r <= 1'b0;
-                    ex_state      <= EX_IDLE;
+                    use_ms_cand_r  <= 1'b0;
+                    e_from_m_r     <= 1'b0;
+                    e_leg_probed_r <= 1'b0;
+                    ex_state       <= EX_IDLE;
                 end
             endcase
 
@@ -4410,7 +5360,7 @@ module z486
                 end else if (cur_is_x87_op) begin
                     x87_start_r         <= 1'b1;
                     x87_wait_r          <= (ex_uop.op == OP_SYS_OP);
-                    x87_prep_probe_ok_r <= (ex_state == EX_RUN) && cur_is_x87_prep_st && vipt_probe_w_ok_w;
+                    x87_prep_probe_ok_r <= (ex_state == EX_RUN) && cur_is_x87_prep_st && e_probe_w_ok_r;
                     side_sa_r           <= cur_src_a;
                     side_sb_r           <= cur_src_b;
                     ex_state            <= EX_X87_WAIT;
@@ -4426,6 +5376,7 @@ module z486
                     ex_state       <= EX_PM_WAIT;
                 end else if (cur_is_aam_op) begin
                     if (cur_src_b[7:0] == 8'd0) begin
+                        load_ag_to_m = 1'b0;
                         start_fault0_task(8'd0, 1'b0);
                     end else begin
                         aam_cnt  <= 4'd8;
@@ -4437,28 +5388,43 @@ module z486
                 end else if (cur_is_wbinvd) begin
                     ex_need_cs_flush_r <= 1'b1;
                     ex_state           <= EX_WBINVD_DRN;
-                end else if (core_fast_fault_c) begin
-                    start_fault0_task(core_fvec_c, core_fherr_c);
                 end else if (cur_is_latch_wb) begin
                     pri_mode        = 3'd5;
                     ex_vipt_match_r <= cur_is_store_mem;
+                    e_leg_probed_r  <= e_vipt_ok && cur_is_store_mem;
+                    e_from_m_r      <= 1'b0;
                     ex_state        <= EX_PRI_WR;
                 end else if (cur_is_store_mem) begin
                     pri_mode = 3'd6;
-                    if (ex_vipt_seg_fault) begin
-                        start_fault_task(ex_vipt_seg_vec, ex_vipt_seg_herr, ex_vipt_seg_err);
-                    end else if (ex_vipt_hit) begin
-                        load_sec_vipt = 1'b1;
-                        ex_state      <= EX_SEC_WR;
+                    if (e_seg_fault_r) begin
+                        load_ag_to_m = 1'b0;
+                        start_fault_task(e_seg_vec_r, e_seg_herr_r, e_seg_err_r);
+                    end else if (e_pre_st_hit_w) begin
+                        load_sec_vipt  = 1'b1;
+                        e_from_m_r     <= 1'b0;
+                        e_leg_probed_r <= 1'b0;
+                        ex_state       <= EX_SEC_WR;
                     end else begin
                         auth_mode          = 4'd8;
                         ex_sec_is_second_r <= 1'b0;
                         ex_state           <= EX_SEC_WAIT;
                     end
                 end else if (ex_uop.sec_op == SEC_PUSH || ex_uop.sec_op == SEC_ST_EDI) begin
-                    pri_mode      = 3'd6;
-                    load_sec_vipt = 1'b1;
-                    ex_state      <= EX_SEC_WR;
+                    if (ex_uop.sec_op == SEC_ST_EDI) begin
+                        if ((cur_mem_lin[31:12] != rep_ds_lin_hi_r) || (cur_mem_off[31:12] != rep_ds_off_hi_r)) begin
+                            rep_ds_valid_r <= 1'b0;
+                            rep_ds_keep_c   = 1'b0;
+                        end
+                        rep_ds_lin_lo_nxt_c   = {1'b0, cur_mem_lin[11:0]} + {9'd0, cur_bytes};
+                        rep_ds_off_lo_nxt_c   = {1'b0, cur_mem_off[11:0]} + {9'd0, cur_bytes};
+                        rep_ds_next_lin_lo_r <= rep_ds_lin_lo_nxt_c;
+                        rep_ds_next_off_lo_r <= rep_ds_off_lo_nxt_c;
+                    end
+                    pri_mode       = 3'd6;
+                    load_sec_vipt  = 1'b1;
+                    e_from_m_r     <= 1'b0;
+                    e_leg_probed_r <= 1'b0;
+                    ex_state       <= EX_SEC_WR;
                 end
             end
 
@@ -4473,9 +5439,11 @@ module z486
                 for (int si = 0; si < 8; si++) begin
                     if (pm_swe && (pm_wb_seg_idx == 3'(si))) begin
                         segs[si] <= pm_wb_seg_val;
+                        if (si == ZSEG_CS) ex_cs_meip_blk_r <= pm_wb_seg_val.base[31:5] + macro_eip[31:5];
                     end else if (rm_swe && (rm_sidx == 3'(si))) begin
                         segs[si].sel  <= cur_src_a[15:0];
                         segs[si].base <= {12'd0, cur_src_a[15:0], 4'd0};
+                        if (si == ZSEG_CS) ex_cs_meip_blk_r <= {12'd0, cur_src_a[15:1]} + macro_eip[31:5];
                         if (vm) begin
                             segs[si].limit_raw <= 20'h0FFFF;
                             segs[si].flags     <= z486_make_seg_flags(4'h2, 1'b0, 2'd3, 1'b1, 1'b0, 1'b0, 1'b0);
@@ -4546,7 +5514,7 @@ module z486
                             end
                             SYS_CLTS: CR0[3] <= 1'b0;
                             SYS_INVLPG: begin
-                                inv_s_c       = ex_mar.seg_ovr_valid ? ex_mar.seg_ovr : ex_mar.default_seg;
+                                inv_s_c       = ex_mar.eff_data_seg;
                                 tlb_ip_r     <= 1'b1;
                                 tlb_ip_lin_r <= segs[inv_s_c].base + cur_src_a;
                             end
@@ -4562,20 +5530,39 @@ module z486
             // 3. Single Shared Uop Commit & Back-to-Back D2 / MSROM Handoff!
             // -----------------------------------------------------------------
             if (ret_fire) begin
-                // Non-GPR Temp / Internal Register Commit (uses ret_res without vipt_pure_val_c!)
+                // Non-GPR Temp / Internal Register Commit (pure-FF int_wb_c severs 240 FFs of t[1..5]/tmpa/tmp_sel/desc_* from ALU!)
                 if (ex_uop.sec_op == SEC_TMPA_STEP) begin
                     tmpa <= fast_ptr_tmpa;
                 end
                 if (!ret_sup_wb && ex_uop.dst != REG_NONE && ex_uop.mem_op != MEM_RMW) begin
+                    logic [31:0] int_wb_c;
+                    case (ex_state)
+                        EX_SIDE_WAIT: int_wb_c = eu2_res;
+                        EX_X87_WAIT:  int_wb_c = x87_res;
+                        EX_PM_WAIT:   int_wb_c = pm_res;
+                        default:      int_wb_c = pri_res_r;
+                    endcase
+                    // synthesis translate_off
+                    if (((ex_uop.dst >= REG_T1 && ex_uop.dst <= REG_TMP_SEL) ||
+                         (ex_uop.dst == REG_DESC_LO) || (ex_uop.dst == REG_DESC_HI)) &&
+                        (int_wb_c !== ret_res)) begin
+                        $fatal(1, "z486: int_wb_c=%h != ret_res=%h in state=%0d op=%0d dst=%0d",
+                               int_wb_c, ret_res, ex_state, ex_uop.op, ex_uop.dst);
+                    end
+                    // synthesis translate_on
                     case (ex_uop.dst)
-                        REG_T0, REG_T1, REG_T2, REG_T3, REG_T4, REG_T5: begin
-                            t[3'(ex_uop.dst - REG_T0)] <= (ex_wb_sz_r == 2'd0) ? {24'd0, ret_res[7:0]} :
-                                                          (ex_wb_sz_r == 2'd1) ? {16'd0, ret_res[15:0]} : ret_res;
+                        REG_T0: begin
+                            t[0] <= (ex_wb_sz_r == 2'd0) ? {24'd0, ret_res[7:0]} :
+                                    (ex_wb_sz_r == 2'd1) ? {16'd0, ret_res[15:0]} : ret_res;
                         end
-                        REG_TMPA:    tmpa    <= ret_res;
-                        REG_TMP_SEL: tmp_sel <= ret_res[15:0];
-                        REG_DESC_LO: desc_lo <= ret_res;
-                        REG_DESC_HI: desc_hi <= ret_res;
+                        REG_T1, REG_T2, REG_T3, REG_T4, REG_T5: begin
+                            t[3'(ex_uop.dst - REG_T0)] <= (ex_wb_sz_r == 2'd0) ? {24'd0, int_wb_c[7:0]} :
+                                                          (ex_wb_sz_r == 2'd1) ? {16'd0, int_wb_c[15:0]} : int_wb_c;
+                        end
+                        REG_TMPA:    tmpa    <= int_wb_c;
+                        REG_TMP_SEL: tmp_sel <= int_wb_c[15:0];
+                        REG_DESC_LO: desc_lo <= int_wb_c;
+                        REG_DESC_HI: desc_hi <= int_wb_c;
                         default: ;
                     endcase
                 end
@@ -4587,40 +5574,113 @@ module z486
 
                 // E. Next MSROM Uop vs Macro-Instruction Retirement / Back-to-Back D2 Issue
                 if (!ex_uop.uop_end) begin
+                    logic        same_page_st_reuse, st_c12_old, st_c12_new, rep_pipe_stay;
+                    logic [11:0] st_sbase_lo, st_lin_lo_new;
+                    logic [12:0] rep_es_lin_next13;
+                    logic [31:0] st_edi_off_c;
+                    // Use fast_ptr_edi directly (decouples e_leg_probed_r from use_ms_cand_r -> ea_fwd_sel32 -> Add39!)
+                    st_edi_off_c                = ex_mar.asz32 ? fast_ptr_edi : {16'd0, fast_ptr_edi[15:0]};
+                    st_sbase_lo                 = ex_seg_lin_r ? 12'd0 : segs[ex_vipt_seg_r].base[11:0];
+                    st_c12_old                  = (({1'b0, st_sbase_lo} + {1'b0, ex_mem_off_r[11:0]}) >= 13'h1000);
+                    {st_c12_new, st_lin_lo_new} = {1'b0, st_sbase_lo} + {1'b0, st_edi_off_c[11:0]};
+                    rep_es_lin_next13           = {1'b0, ex_mem_lin_r[11:0]} + {9'd0, cur_bytes};
+                    rep_pipe_stay               = rep_pipe_vipt_en && ex_vipt_hit &&
+                                                  use_ms_cand_r && ms_can_stream && jcc_rep_cont_ok &&
+                                                  rep_es_valid_r && !rep_es_is_vga_r &&
+                                                  (st_edi_off_c[31:12] == rep_es_off_hi_r) &&
+                                                  (st_edi_off_c[11:0] <= 12'hFFC) &&
+                                                  !rep_es_lin_next13[12] && (rep_es_lin_next13[11:0] <= 12'hFFC) &&
+                                                  (({1'b0, rep_es_lin_next13[1:0]} + {1'b0, cur_bytes[2:0]}) <= 4'd4);
+                    same_page_st_reuse          = use_ms_cand_r && ms_can_stream && e_vipt_ok &&
+                                                  (e_st_tlb_ok_r || e_st_vga_ok_r) && !e_seg_fault_r && !dr7_any_en_r &&
+                                                  (ms_uop_a.mem_op == MEM_STORE) && (ms_uop_a.addr_mode == ADDR_EDI) &&
+                                                  !ex_seg_lin_r && (ex_vipt_seg_r == ZSEG_ES) &&
+                                                  !ex_vipt_sflags_r[14] &&
+                                                  (ex_vipt_sflags_r[6] || (ex_vipt_slim_raw_r[11:0] == 12'hFFF)) &&
+                                                  (st_edi_off_c[31:12] == ex_mem_off_r[31:12]) && (st_edi_off_c[11:0] <= 12'hFFC) &&
+                                                  (st_c12_new == st_c12_old) &&
+                                                  (({1'b0, st_lin_lo_new[1:0]} + {1'b0, cur_bytes[2:0]}) <= 4'd4);
                     if (ret_br_tk) begin
                         EIP                <= ret_br_tgt;
                         branched_this_insn <= 1'b1;
                     end
                     EFLAGS           <= ret_efl_final;
+                    fres_v_r         <= ret_upd_szp;
                     call_uip         <= ret_next_call_uip;
                     cur_uip          <= ret_next_uip;
-                    ex_vipt_launched <= 1'b0;
-                    ex_vipt_match_r  <= ms_can_stream && d2_vipt_preread;
-                    use_ms_cand_r    <= ms_can_stream && !ms_uop_a.uop_end;
+                    e_from_m_r       <= 1'b0;
                     ex_uop           <= ms_uop_a;
-                    load_cand_ex     = 1'b1;
-                    ex_state         <= ms_can_stream ? EX_RUN : EX_MSROM_ADDR;
+                    load_cand_ex      = 1'b1;
+                    if ((ex_state == EX_SEC_WR) && rep_pipe_r) begin
+                        mem_val_mode      = 2'd1;
+                        ex_sec_from_mem_r <= 1'b1;
+                    end
+                    if (rep_pipe_stay) begin
+                        logic [12:0] rp_nxt_lin_lo_c, rp_nxt_off_lo_c;
+                        logic        rp_nxt_ok_c;
+                        rp_nxt_lin_lo_c      = {1'b0, rep_ds_next_lin_lo_r[11:0]} + {9'd0, cur_bytes};
+                        rp_nxt_off_lo_c      = {1'b0, rep_ds_next_off_lo_r[11:0]} + {9'd0, cur_bytes};
+                        rp_nxt_ok_c          = !rp_nxt_lin_lo_c[12] && !rp_nxt_off_lo_c[12] &&
+                                               (rp_nxt_off_lo_c[11:3] != 9'h1FF) && !dr7_any_en_r;
+                        rep_ds_next_lin_lo_r <= rp_nxt_lin_lo_c;
+                        rep_ds_next_off_lo_r <= rp_nxt_off_lo_c;
+                        ex_mem_off_r     <= st_edi_off_c;
+                        ex_mem_lin_r     <= {rep_es_lin_hi_r, rep_es_lin_next13[11:0]};
+                        e_phys_r         <= {rep_es_pfn_r, rep_es_lin_next13[11:0]};
+                        e_leg_probed_r   <= 1'b1;
+                        e_seg_fault_r    <= 1'b0;
+                        e_st_tlb_ok_r    <= 1'b1;
+                        e_st_vga_ok_r    <= 1'b0;
+                        e_is_vga_r       <= 1'b0;
+                        ex_vipt_launched <= 1'b0;
+                        rep_pipe_r       <= rp_nxt_ok_c && d2_vipt_preread && dcache_vipt_probe_accepted;
+                        ex_vipt_match_r  <= rp_nxt_ok_c && d2_vipt_preread && dcache_vipt_probe_accepted;
+                        use_ms_cand_r    <= 1'b1;
+                        ex_state         <= EX_SEC_WR;
+                    end else begin
+                        rep_pipe_r        <= 1'b0;
+                        e_leg_probed_r    <= ms_can_stream && (!uop_uses_vipt_fn(ms_uop_a) || same_page_st_reuse);
+                        e_phys_r[11:0]    <= st_lin_lo_new;
+                        ex_vipt_launched  <= 1'b0;
+                        ex_vipt_match_r   <= !rep_pipe_active && ms_can_stream && d2_vipt_preread;
+                        use_ms_cand_r     <= ms_can_stream && !ms_uop_a.uop_end;
+                        load_cand_ex_addr  = 1'b1;
+                        ex_state          <= ms_can_stream ? EX_RUN : EX_MSROM_ADDR;
+                    end
                 end else begin
+                    rep_pipe_r     <= 1'b0;
                     EIP            <= ret_final_eip;
                     EFLAGS         <= ret_efl_final;
+                    fres_v_r       <= ret_upd_szp;
                     dbg_first_done <= 1'b1;
                     debug_ip       <= ret_final_eip;
                     dpi_insn_valid <= 1'b1;
 
                     if (ret_br_res) begin
-                        ex_br_v_r   <= 1'b1;
-                        ex_br_eip_r <= macro_eip;
-                        ex_br_tk_r  <= ret_br_tk;
-                        ex_br_ind_r <= ret_br_ind;
-                        ex_br_ctr_r <= ex_pred_ctr;
-                        ex_br_tgt_r <= ret_br_tgt;
+                        ex_br_v_r       <= 1'b1;
+                        ex_br_eip_r     <= macro_eip;
+                        ex_br_tk_r      <= ret_br_tk;
+                        ex_br_ind_r     <= ret_br_ind;
+                        ex_br_cond_r    <= (ex_uop.op == OP_JCC_REL) || (ex_uop.op == OP_LOOP);
+                        ex_br_ctr_r     <= ex_pred_ctr;
+                        ex_br_pht_idx_r <= ex_pred_pht_idx;
+                        ex_br_tgt_r     <= ret_br_tgt;
                     end
 
                     if (ret_need_fl) begin
-                        ex_flush_v_r   <= 1'b1;
-                        ex_flush_eip_r <= ret_final_eip;
-                        ex_flush_wd_r  <= smc_active_now;
-                        smc_pending_r  <= 1'b0;
+                        ex_flush_v_r        <= 1'b1;
+                        ex_flush_eip_r      <= ret_final_eip;
+                        ex_flush_wd_r       <= smc_active_now;
+                        ex_flush_rsb_keep_r <= !ret_force_fl && !ex_need_cs_flush_r && !smc_active_now &&
+                                               !branched_this_insn &&
+                                               (ex_uop.op == OP_JCC_REL || ex_uop.op == OP_JMP_REL ||
+                                                ex_uop.op == OP_JMP_NEAR_ABS || ex_uop.op == OP_LOOP);
+                        ex_flush_rsb_sp_r   <= ex_rsb_sp;
+                        ex_flush_rsb_cnt_r  <= ex_rsb_cnt;
+                        smc_pending_r       <= 1'b0;
+                        m_valid_r           <= 1'b0;
+                        m_first_cyc_r       <= 1'b0;
+                        load_ag_to_m        = 1'b0;
                     end
                     ex_need_cs_flush_r <= 1'b0;
 
@@ -4634,44 +5694,99 @@ module z486
                         pm_etrap_r     <= 1'b1;
                         pm_wait_mode_r <= 2'd2;
                         use_ms_cand_r  <= 1'b0;
+                        m_valid_r      <= 1'b0;
+                        m_first_cyc_r  <= 1'b0;
+                        load_ag_to_m   = 1'b0;
+                        e_from_m_r     <= 1'b0;
+                        e_leg_probed_r <= 1'b0;
                         ex_state       <= EX_PM_WAIT;
-                    end else if (can_accept_d2) begin
-                        macro_eip          <= iq_macro_eip;
-                        EIP                <= iq_macro_eip;
-                        // Rollback shadows esp0/esi0/edi0/ecx0 are latched directly from gpr[] in EX_RUN(ex_first_uop) / EX_MSROM_LAT!
-                        trap_armed         <= 1'b0;
-                        inhibit_irq        <= (iq_disp_attr & DISP_FLAG_INHIBIT) != 6'd0;
-                        inhibit_tf         <= (iq_disp_attr & DISP_FLAG_INHIBIT) != 6'd0;
-                        branched_this_insn <= 1'b0;
-                        rep_active         <= iq_is_msrom && iq_is_rep_str;
-                        dbg_dclr_r         <= 1'b1;
-                        ex_mar             <= iq_mar;
-                        ex_ea_ctl          <= iq_ea_ctl;
-                        ex_pred_taken      <= iq_pred_taken;
-                        ex_pred_ctr        <= iq_pred_ctr;
-                        ex_pred_tgt        <= iq_pred_tgt;
-                        i_issue            <= 1'b1;
+                    end else if (!(m_to_e_fire || ag_to_e_fire)) begin
+                        use_ms_cand_r  <= 1'b0;
+                        e_from_m_r     <= 1'b0;
+                        e_leg_probed_r <= 1'b0;
+                        ex_state       <= EX_IDLE;
+                    end
+                end
+            end
 
-                        if (iq_is_msrom) begin
-                            ex_in_msrom   <= 1'b1;
-                            ex_first_uop  <= 1'b1;
-                            cur_uip       <= iq_msrom_entry;
-                            use_ms_cand_r <= 1'b1;
-                            ex_state      <= EX_MSROM_LAT;
-                        end else begin
-                            ex_in_msrom      <= 1'b0;
-                            ex_first_uop     <= 1'b1;
-                            ex_vipt_launched <= 1'b0;
-                            ex_vipt_match_r  <= d2_vipt_preread;
-                            use_ms_cand_r    <= !iq_uop.uop_end;
-                            cur_uip          <= 11'd0;
-                            ex_uop           <= iq_uop;
-                            load_cand_ex     = 1'b1;
-                            ex_state         <= EX_RUN;
-                        end
+            // Decouple M->E and AG->E register enables from ret_fire/mmu_auth_done/smc_hit_all!
+            load_m_to_ex  = m_to_e_fire;
+            load_ag_to_ex = !m_to_e_fire && ag_to_e_fire;
+            // synthesis translate_off
+            if (e_can_chain_m && (!ret_fire || !ex_uop.uop_end || smc_hit_all ||
+                                  (ret_need_fl && !((((ex_uop.op == OP_JCC_REL) && (ex_mar_cc_true != ex_pred_taken)) ||
+                                                     ((ex_state == EX_EXEC_CORE) && (ex_uop.op == OP_RET_NEAR) &&
+                                                      ex_pred_taken && (ret_br_tgt_w != ex_pred_tgt))) &&
+                                                    !ret_force_fl && !ex_need_cs_flush_r && !smc_active_now && !branched_this_insn)) ||
+                                  ((ret_take_tf || ret_take_db) && !single_step))) begin
+                $fatal(1, "z486: e_can_chain_m invariant violated in state=%0d ret=%0b end=%0b fl=%0b smc=%0b tf=%0b db=%0b",
+                       ex_state, ret_fire, ex_uop.uop_end, ret_need_fl, smc_hit_all, ret_take_tf, ret_take_db);
+            end
+            // synthesis translate_on
+
+            if (load_ag_to_ex) begin
+                e_from_m_r         <= 1'b0;
+                rep_es_valid_r     <= 1'b0;
+                macro_eip          <= iq_macro_eip;
+                ex_next_eip_raw_r  <= ag_next_eip_raw_w;
+                ex_cs_meip_blk_r   <= ag_cs_meip_blk_w;
+                EIP                <= iq_macro_eip;
+                esp0               <= gm[4];
+                esi0               <= gm[6];
+                edi0               <= gm[7];
+                ecx0               <= gm[1];
+                trap_armed         <= EFLAGS[EFL_BIT_TF] && !inhibit_tf;
+                inhibit_irq        <= 1'b0;
+                inhibit_tf         <= 1'b0;
+                branched_this_insn <= 1'b0;
+                rep_active         <= 1'b0;
+                rep_pipe_r         <= 1'b0;
+                ex_need_cs_flush_r <= 1'b0;
+                dbg_dclr_r         <= 1'b1;
+                ex_mar             <= iq_mar;
+                ex_ea_ctl          <= iq_ea_ctl;
+                ex_pred_taken      <= iq_pred_taken;
+                ex_pred_ctr        <= iq_pred_ctr;
+                ex_pred_pht_idx    <= iq_pred_pht_idx;
+                ex_pred_tgt        <= iq_pred_tgt;
+                ex_rsb_sp          <= iq_rsb_sp;
+                ex_rsb_cnt         <= iq_rsb_cnt;
+                i_issue            <= 1'b1;
+
+                if (iq_any_fault) begin
+                    e_leg_probed_r <= 1'b0;
+                    if (iq_bp_fault) begin
+                        DR6      <= DR6 | {28'd0, iq_bp_hit_m};
+                        EFLAGS   <= eflags_arch | (32'd1 << EFL_BIT_RF);
+                        fres_v_r <= 1'b0;
+                    end
+                    if (iq_fault_cr2_we) CR2 <= iq_fault_cr2_val;
+                    start_fault_task(iq_fault_vec, iq_fault_herr, iq_fault_err);
+                end else begin
+                    if ((iq_disp_attr & DISP_FLAG_INHIBIT) != 6'd0) begin
+                        inhibit_irq <= 1'b1;
+                        inhibit_tf  <= 1'b1;
+                    end
+                    if (iq_is_msrom) begin
+                        e_leg_probed_r <= 1'b0;
+                        rep_active     <= iq_is_rep_str;
+                        ex_in_msrom    <= 1'b1;
+                        ex_first_uop   <= 1'b1;
+                        cur_uip        <= iq_msrom_entry;
+                        use_ms_cand_r  <= 1'b1;
+                        ex_state       <= EX_MSROM_LAT;
                     end else begin
-                        use_ms_cand_r <= 1'b0;
-                        ex_state      <= EX_IDLE;
+                        e_leg_probed_r   <= !(cand_is_load_mem || cand_is_store_mem || cand_is_x87_prep_st);
+                        ex_in_msrom      <= 1'b0;
+                        ex_first_uop     <= 1'b1;
+                        ex_vipt_launched <= 1'b0;
+                        ex_vipt_match_r  <= d2_vipt_preread && d2_preread_is_ag;
+                        use_ms_cand_r    <= !iq_uop.uop_end;
+                        cur_uip          <= 11'd0;
+                        ex_uop            <= iq_uop;
+                        load_cand_ex       = 1'b1;
+                        load_cand_ex_addr  = 1'b1;
+                        ex_state          <= EX_RUN;
                     end
                 end
             end
@@ -4698,25 +5813,25 @@ module z486
                 else if (auth_mode == 4'd8)
                     ex_auth_wdata_r <= core_eff_store_c;
                 else if (auth_mode == 4'd6 || auth_mode == 4'd7)
-                    ex_auth_wdata_r <= pri_store_r;
+                    ex_auth_wdata_r <= ((ex_state == EX_SEC_WR) && ex_sec_from_mem_r) ? mem_val_r : pri_store_r;
             end
             if (pri_mode != 3'd0) begin
+                ex_sec_from_mem_r <= (pri_mode == 3'd1) || (pri_mode == 3'd7);
                 pri_cmpxchg_eax_r <= (pri_mode == 3'd5) && latch_cmpxchg_eax_c;
                 pri_fault_r       <= (pri_mode == 3'd5) && core_do_fault_c;
+                pri_upd_szp_r     <= (pri_mode == 3'd5) ? latch_upd_szp_c :
+                                     (pri_mode == 3'd6) ? core_upd_szp_c  : 1'b0;
                 if (pri_mode == 3'd5) begin
                     pri_fvec_r  <= core_fvec_c;
                     pri_fherr_r <= core_fherr_c;
                 end
                 case (pri_mode)
-                    3'd1: begin
+                    3'd1, 3'd7: begin
                         pri_res_r         <= 32'd0;
-                        pri_store_r       <= ex_vipt_rdata;
                         pri_sup_wb_r      <= 1'b0;
-                        pri_efl_r         <= EFLAGS;
+                        pri_efl_r         <= eflags_arch;
                         pri_br_res_r      <= 1'b0;
                         pri_br_taken_r    <= 1'b0;
-                        pri_br_tgt_r      <= 32'd0;
-                        pri_br_ind_r      <= 1'b0;
                         pri_force_flush_r <= 1'b0;
                         pri_halted_next_r <= halted;
                     end
@@ -4724,7 +5839,7 @@ module z486
                         pri_res_r         <= eu2_res;
                         pri_store_r       <= eu2_res;
                         pri_sup_wb_r      <= 1'b0;
-                        pri_efl_r         <= eu2_eflags_we ? eu2_eflags_out : EFLAGS;
+                        pri_efl_r         <= eu2_eflags_we ? eu2_eflags_out : eflags_arch;
                         pri_br_res_r      <= 1'b0;
                         pri_br_taken_r    <= 1'b0;
                         pri_force_flush_r <= 1'b0;
@@ -4734,7 +5849,7 @@ module z486
                         pri_res_r         <= x87_res;
                         pri_store_r       <= x87_res;
                         pri_sup_wb_r      <= (ex_uop.op == OP_SYS_OP);
-                        pri_efl_r         <= EFLAGS;
+                        pri_efl_r         <= eflags_arch;
                         pri_br_res_r      <= 1'b0;
                         pri_br_taken_r    <= 1'b0;
                         pri_force_flush_r <= 1'b0;
@@ -4744,11 +5859,9 @@ module z486
                         pri_res_r         <= pm_res;
                         pri_store_r       <= pm_res;
                         pri_sup_wb_r      <= pm_sup_wb;
-                        pri_efl_r         <= pm_wb_efl_we ? pm_wb_efl : EFLAGS;
+                        pri_efl_r         <= pm_wb_efl_we ? pm_wb_efl : eflags_arch;
                         pri_br_res_r      <= pm_branched;
                         pri_br_taken_r    <= pm_branched;
-                        pri_br_tgt_r      <= pm_wb_eip_we ? pm_wb_eip : EIP;
-                        pri_br_ind_r      <= 1'b1;
                         pri_force_flush_r <= pm_branched;
                         pri_halted_next_r <= pm_halted_set ? 1'b1 : halted;
                     end
@@ -4759,10 +5872,8 @@ module z486
                         pri_efl_r         <= latch_efl_c;
                         pri_br_res_r      <= core_br_res_c;
                         pri_br_taken_r    <= core_br_tk_c;
-                        pri_br_tgt_r      <= core_br_tgt_c;
-                        pri_br_ind_r      <= core_br_ind_c;
                         pri_force_flush_r <= core_force_fl_c;
-                        pri_halted_next_r <= halted;
+                        pri_halted_next_r <= core_hlt_next_c;
                     end
                     default: begin
                         pri_res_r         <= core_fast_res_c;
@@ -4771,98 +5882,334 @@ module z486
                         pri_efl_r         <= core_efl_c;
                         pri_br_res_r      <= core_br_res_c;
                         pri_br_taken_r    <= core_br_tk_c;
-                        pri_br_tgt_r      <= core_br_tgt_c;
-                        pri_br_ind_r      <= core_br_ind_c;
                         pri_force_flush_r <= core_force_fl_c;
                         pri_halted_next_r <= core_hlt_next_c;
                     end
                 endcase
+                // Decouple pri_br_tgt_r/pri_br_tgt_eq_r/pri_br_ind_r from x87_done/eu2_done/fres_r!
+                if ((pri_mode == 3'd4) || (pri_mode == 3'd5) || (pri_mode == 3'd6)) begin
+                    pri_br_tgt_r    <= (pri_mode == 3'd4) ? (pm_wb_eip_we ? pm_wb_eip : EIP) : core_br_tgt_c;
+                    pri_br_ind_r    <= (pri_mode == 3'd4) ? 1'b1 : core_br_ind_c;
+                    pri_br_tgt_eq_r <= (pri_mode == 3'd4) ? 1'b0 :
+                                       ((ex_uop.op == OP_JMP_NEAR_ABS) || (ex_uop.op == OP_CALL_NEAR_ABS)) ? (abs_br_tgt == ex_pred_tgt) :
+                                       (ex_uop.op == OP_RET_NEAR) ? (ret_br_tgt_w == ex_pred_tgt) : ex_rel_pred_eq_r;
+                end
             end
 
-            // Single unified candidate/secondary EX pipeline register & VIPT descriptor load port (pure-FF may_load_sec_c cuts ex_vipt_seg_fault/hit from data!)
+            // Single unified candidate/secondary EX & Stage-M pipeline register load ports
             begin
                 logic        may_load_sec_c;
-                logic [2:0]  nxt_vseg;
+                logic [2:0]  nxt_vseg, vipt_seg_rd_idx;
+                logic [13:0] vipt_seg_sel_hi_w;
+                logic [15:0] vipt_seg_flags_w;
+                logic [19:0] vipt_seg_lim_raw_w;
                 logic [31:0] nxt_off, nxt_lin;
                 logic [3:0]  nxt_vbytes;
-                may_load_sec_c  = ex_has_sec_wr_r &&
-                                  ((ex_state == EX_RUN) || (ex_state == EX_EXEC_CORE) ||
-                                   (ex_state == EX_PRI_WR) || ((ex_state == EX_SEC_WAIT) && !ex_sec_is_second_r));
-                nxt_vseg        = may_load_sec_c ? sec_seg    : cand_sidx;
-                nxt_off         = may_load_sec_c ? sec_off    : cand_off;
-                nxt_lin         = may_load_sec_c ? sec_lin    : cand_lin;
-                nxt_vbytes      = may_load_sec_c ? cur_bytes  : cand_vipt_bytes;
+                logic [23:0] cand_pwh0;
+                may_load_sec_c     = ex_has_sec_wr_r &&
+                                     ((ex_state == EX_RUN) || (ex_state == EX_EXEC_CORE) ||
+                                      (ex_state == EX_PRI_WR) || ((ex_state == EX_SEC_WAIT) && !ex_sec_is_second_r));
+                nxt_vseg           = may_load_sec_c ? sec_seg    : cand_sidx;
+                nxt_off            = may_load_sec_c ? sec_off    : cand_off;
+                nxt_lin            = may_load_sec_c ? sec_lin    : cand_lin;
+                nxt_vbytes         = may_load_sec_c ? cur_bytes  : cand_vipt_bytes;
+                // load_ag_to_m & may_load_sec_c are mutually exclusive (asserted below), so nxt_* is already cand_* on load_ag_to_m!
+                vipt_seg_rd_idx    = nxt_vseg;
+                vipt_seg_sel_hi_w  = segs[vipt_seg_rd_idx].sel[15:2];
+                vipt_seg_flags_w   = segs[vipt_seg_rd_idx].flags;
+                vipt_seg_lim_raw_w = segs[vipt_seg_rd_idx].limit_raw;
+                cand_pwh0          = calc_pwh0_fn(cand_uop_in, cand_dst_gpr, cand_dst_idx, cand_dec.dst_hi8, cand_dec.wb_sz);
+
                 // synthesis translate_off
+                if (ag_to_m_fire && may_load_sec_c) begin
+                    $fatal(1, "z486: ag_to_m_fire && may_load_sec_c in state=%0d!", ex_state);
+                end
                 if (load_cand_ex && may_load_sec_c) begin
                     $fatal(1, "z486: load_cand_ex && may_load_sec_c in state=%0d!", ex_state);
                 end
-                if (load_sec_vipt && !may_load_sec_c) begin
-                    $fatal(1, "z486: load_sec_vipt && !may_load_sec_c in state=%0d!", ex_state);
+                if (load_cand_ex && load_m_to_ex) begin
+                    $fatal(1, "z486: load_cand_ex && load_m_to_ex in state=%0d!", ex_state);
+                end
+                if (load_cand_ex && ag_to_m_fire) begin
+                    $fatal(1, "z486: load_cand_ex && ag_to_m_fire in state=%0d!", ex_state);
+                end
+                if (load_sec_vipt && (!may_load_sec_c || load_m_to_ex || ag_to_m_fire)) begin
+                    $fatal(1, "z486: bad load_sec_vipt in state=%0d!", ex_state);
+                end
+                if (e_pre_st_req_w && (ex_state == EX_RUN || ex_state == EX_EXEC_CORE) &&
+                    (fast_non_alu_wdata_c !== core_eff_store_c)) begin
+                    $fatal(1, "z486: fast_non_alu_wdata_c=%h != core_eff_store_c=%h op=%0d mop=%0d",
+                           fast_non_alu_wdata_c, core_eff_store_c, ex_uop.op, ex_uop.mem_op);
                 end
                 // synthesis translate_on
-                if (load_cand_ex || load_sec_vipt) begin
+
+                // Only the 1-bit m_valid_r depends on flush/fault gating (load_ag_to_m);
+                // all ~400 m_r.* data FFs load directly on ag_to_m_fire (decoupled from ret_need_fl / mispred!).
+                if (load_ag_to_m) m_valid_r <= 1'b1;
+
+                if (ag_to_m_fire) begin
+                    logic ag_uses_vipt_c, ag_probe_ok_c;
+                    ag_uses_vipt_c = cand_is_load_mem || cand_is_store_mem || cand_is_x87_prep_st;
+                    ag_probe_ok_c  = d2_vipt_preread && d2_preread_is_ag && d2_vipt_ready;
+                    m_first_cyc_r         <= load_ag_to_m && (!ag_uses_vipt_c || ag_probe_ok_c);
+                    m_vipt_match_r        <= ag_uses_vipt_c && ag_probe_ok_c;
+                    m_lat_valid_r         <= 1'b0;
+                    m_lat_reprobe_r       <= ag_uses_vipt_c && !ag_probe_ok_c;
+                    m_r.mar               <= iq_mar;
+                    // Prune dead AG-only MAR fields in Stage M (never read in M or single-uop E)
+                    m_r.mar.disp          <= 32'd0;
+                    m_r.mar.has_modrm     <= 1'b0;
+                    m_r.mar.moffs         <= 1'b0;
+                    m_r.mar.grp_valid     <= 1'b0;
+                    m_r.mar.lock_pfx      <= 1'b0;
+                    m_r.mar.rep_pfx       <= 2'd0;
+                    m_r.uop               <= iq_uop;
+                    m_r.macro_eip         <= iq_macro_eip;
+                    m_r.inhibit_irq       <= (iq_disp_attr & DISP_FLAG_INHIBIT) != 6'd0;
+                    m_r.pred_taken        <= iq_pred_taken;
+                    m_r.pred_ctr          <= iq_pred_ctr;
+                    m_r.pred_pht_idx      <= iq_pred_pht_idx;
+                    m_r.pred_tgt          <= iq_pred_tgt;
+                    m_r.rsb_sp            <= iq_rsb_sp;
+                    m_r.rsb_cnt           <= iq_rsb_cnt;
+                    m_r.dec               <= cand_dec;
+                    m_r.sa_idx            <= cand_sa_idx;
+                    m_r.dst_gpr           <= cand_dst_gpr;
+                    m_r.dst_idx           <= cand_dst_idx;
+                    m_r.vipt_bytes        <= cand_vipt_bytes;
+                    m_r.ea_fwd_mask       <= cand_ea_fwd_mask;
+                    m_r.sp_delta          <= cand_sp_delta;
+                    m_r.e_sp_delta        <= cand_e_sp_delta;
+                    m_r.vipt_ssel_hi      <= vipt_seg_sel_hi_w;
+                    m_r.vipt_sflags       <= vipt_seg_flags_w;
+                    m_r.vipt_slim_raw     <= vipt_seg_lim_raw_w;
+                    m_r.mem_off           <= cand_off;
+                    m_r.mem_lin           <= cand_lin;
+                    m_r.next_eip_raw      <= ag_next_eip_raw_w;
+                    m_r.cs_meip_blk       <= ag_cs_meip_blk_w;
+                end
+
+                if (load_m_to_ex) begin
+                    logic        m_load_to_sec_c, m_x87_fast_m32_c;
+                    logic [23:0] m_pwh0_c;
+                    m_load_to_sec_c  = m_r.dec.is_load_mem && !m_is_store_w && !m_r.dec.is_multi_ex &&
+                                       (m_r.uop.flag_ctl == FLG_NONE) && (m_r.uop.src_a == REG_MEM_VAL) &&
+                                       (m_r.uop.op == OP_MOV) &&
+                                       ((m_r.uop.sec_op == SEC_ST_EDI) || (m_r.uop.sec_op == SEC_PUSH));
+                    m_x87_fast_m32_c = m_r.dec.x87_is_m32 && x87_fast_m32_ready;
+                    m_pwh0_c         = calc_pwh0_fn(m_r.uop, m_r.dst_gpr, m_r.dst_idx, m_r.dec.dst_hi8, m_r.dec.wb_sz);
+
+                    macro_eip            <= m_r.macro_eip;
+                    ex_next_eip_raw_r    <= m_r.next_eip_raw;
+                    ex_cs_meip_blk_r     <= m_r.cs_meip_blk;
+                    EIP                  <= m_r.macro_eip;
+                    trap_armed           <= 1'b0;
+                    inhibit_irq          <= m_r.inhibit_irq;
+                    inhibit_tf           <= m_r.inhibit_irq;
+                    branched_this_insn   <= 1'b0;
+                    rep_active           <= 1'b0;
+                    rep_pipe_r           <= 1'b0;
+                    ex_need_cs_flush_r   <= 1'b0;
+                    dbg_dclr_r           <= 1'b1;
+                    i_issue              <= 1'b1;
+                    ex_in_msrom          <= 1'b0;
+                    ex_first_uop         <= 1'b1;
+                    ex_vipt_launched     <= 1'b0;
+                    use_ms_cand_r        <= 1'b0;
+                    cur_uip              <= 11'd0;
+
+                    ex_mar               <= m_r.mar;
+                    ex_uop               <= m_r.uop;
+                    ex_pred_taken        <= m_r.pred_taken;
+                    ex_pred_ctr          <= m_r.pred_ctr;
+                    ex_pred_pht_idx      <= m_r.pred_pht_idx;
+                    ex_pred_tgt          <= m_r.pred_tgt;
+                    ex_rsb_sp            <= m_r.rsb_sp;
+                    ex_rsb_cnt           <= m_r.rsb_cnt;
+                    ex_dec_r             <= m_r.dec;
+                    ex_sa_idx_r          <= m_r.sa_idx;
+                    ex_vipt_bytes_r      <= m_r.vipt_bytes;
+                    ex_dst_pwh0_r        <= m_pwh0_c;
+                    ex_vipt_seg_r        <= m_r.dec.eff_seg;
+                    ex_vipt_ssel_hi_r    <= m_r.vipt_ssel_hi;
+                    ex_vipt_sflags_r     <= m_r.vipt_sflags;
+                    ex_vipt_slim_raw_r   <= m_r.vipt_slim_raw;
+                    ex_mem_off_r         <= m_r.mem_off;
+                    ex_mem_lin_r         <= m_r.mem_lin;
+                    ex_sp_delta_r        <= m_r.e_sp_delta;
+
+                    e_from_m_r           <= 1'b1;
+                    e_leg_probed_r       <= 1'b0;
+                    rep_es_valid_r       <= 1'b0;
+                    e_ld_ok_r            <= m_eff_ld_ok;
+                    e_st_tlb_ok_r        <= m_eff_st_tlb_ok;
+                    e_st_vga_ok_r        <= m_eff_st_vga_ok;
+                    e_rd_tlb_ok_r        <= m_eff_rd_tlb_ok;
+                    e_probe_w_ok_r       <= m_eff_probe_ok;
+                    e_is_vga_r           <= m_eff_is_vga;
+                    e_seg_fault_r        <= m_eff_seg_fault;
+                    e_seg_vec_r          <= m_eff_seg_vec;
+                    e_seg_herr_r         <= m_eff_seg_herr;
+                    e_seg_err_r          <= m_eff_seg_err;
+                    e_phys_r             <= m_eff_phys;
+
+                    mem_val_mode = 2'd3;
+
+                    if ((m_r.uop.mem_op == MEM_PUSH) && !m_r.dec.seg_lin && (m_r.dec.eff_seg == ZSEG_SS) &&
+                        !tlb_flush_all && !tlb_invlpg_valid && !ex_seg_or_sys_op_r &&
+                        !(ex_state != EX_IDLE && ((ex_uop.op == OP_FLAGS_CTL) || (ex_uop.op == OP_SEG_LOAD_RM) || (ex_uop.op == OP_SYS_OP))) &&
+                        m_eff_probe_ok && !m_eff_seg_fault && !dr7_any_en_r &&
+                        !m_r.vipt_sflags[14] &&
+                        (m_r.vipt_sflags[6] || (m_r.vipt_slim_raw[11:0] == 12'hFFF)) &&
+                        !(CR0[18] && EFLAGS[EFL_BIT_AC] && (cpl == 2'd3))) begin
+                        ss_wr_valid_r  <= 1'b1;
+                        ss_wr_is_vga_r <= m_eff_is_vga;
+                        ss_wr_c12_r    <= (m_r.mem_lin[11:0] < m_r.mem_off[11:0]);
+                        ss_wr_off_hi_r <= m_r.mem_off[31:12];
+                        ss_wr_pfn_r    <= m_eff_phys[31:12];
+                    end
+
+                    if ((m_r.dec.is_load_mem || m_is_rmw_w) && m_eff_ld_ok && !m_load_to_sec_c &&
+                        ((m_r.uop.eu_sel != EU_X87) || m_x87_fast_m32_c)) begin
+                        ex_state <= EX_EXEC_CORE;
+                    end else begin
+                        ex_state <= EX_RUN;
+                    end
+                end else if (load_cand_ex_addr || load_sec_vipt) begin
                     ex_vipt_seg_r      <= nxt_vseg;
-                    ex_vipt_ssel_hi_r  <= segs[nxt_vseg].sel[15:2];
-                    ex_vipt_sflags_r   <= segs[nxt_vseg].flags;
-                    ex_vipt_slim_raw_r <= segs[nxt_vseg].limit_raw;
+                    ex_vipt_ssel_hi_r  <= vipt_seg_sel_hi_w;
+                    ex_vipt_sflags_r   <= vipt_seg_flags_w;
+                    ex_vipt_slim_raw_r <= vipt_seg_lim_raw_w;
                     ex_vipt_bytes_r    <= nxt_vbytes;
-                    ex_vipt_end_off_r  <= {1'b0, nxt_off} + {29'd0, nxt_vbytes} - 33'd1;
                     ex_mem_off_r       <= nxt_off;
                     ex_mem_lin_r       <= nxt_lin;
+                    if (load_sec_vipt) begin
+                        // Algebraic carry12 check: when seg.base is unchanged & off_hi matches, lin_hi matches iff carry12 matches!
+                        // Replaces 32-bit sec_base+sec_off + 20-bit cmp with 12-bit add + 1-bit XNOR (-4.5 ns off segs.base -> rep_pipe_r!)
+                        logic [12:0] sec_lo13_c;
+                        logic        sec_reuse_c, ss_wr_reuse_c;
+                        sec_lo13_c  = {1'b0, sec_base[11:0]} + {1'b0, sec_off[11:0]};
+                        sec_reuse_c = rep_active && rep_es_valid_r && !dr7_any_en_r &&
+                                      (ex_uop.sec_op == SEC_ST_EDI) &&
+                                      (sec_edi_off[31:12] == rep_es_off_hi_r) && (sec_edi_off[11:0] <= 12'hFFC) &&
+                                      (sec_lo13_c[12] == rep_es_c12_r) &&
+                                      (({1'b0, sec_lo13_c[1:0]} + {1'b0, cur_bytes[2:0]}) <= 4'd4);
+                        ss_wr_reuse_c = ss_wr_valid_r && !dr7_any_en_r && !tlb_flush_all && !tlb_invlpg_valid &&
+                                        !(CR0[18] && EFLAGS[EFL_BIT_AC] && (cpl == 2'd3)) &&
+                                        (ex_uop.sec_op == SEC_PUSH) &&
+                                        (sec_push_off[31:12] == ss_wr_off_hi_r) && (sec_push_off[11:0] <= 12'hFFC) &&
+                                        (sec_lo13_c[12] == ss_wr_c12_r) &&
+                                        (({1'b0, sec_lo13_c[1:0]} + {1'b0, cur_bytes[2:0]}) <= 4'd4);
+                        // synthesis translate_off
+                        if (sec_reuse_c && (sec_lin[31:12] !== rep_es_lin_hi_r)) begin
+                            $fatal(1, "z486: sec_reuse_c carry12 mismatch lin=%08h != hi=%05h", sec_lin, rep_es_lin_hi_r);
+                        end
+                        // synthesis translate_on
+                        e_leg_probed_r <= sec_reuse_c || ss_wr_reuse_c;
+                        rep_ds_page_ok_c = rep_ds_keep_c && !rep_ds_lin_lo_nxt_c[12] && !rep_ds_off_lo_nxt_c[12] &&
+                                           (rep_ds_off_lo_nxt_c[11:3] != 9'h1FF);
+                        rep_pipe_r     <= sec_reuse_c && rep_ds_page_ok_c && !EFLAGS[EFL_BIT_DF] &&
+                                          d2_vipt_preread && dcache_vipt_probe_accepted;
+                        if (sec_reuse_c)
+                            ex_vipt_match_r <= rep_ds_page_ok_c && !EFLAGS[EFL_BIT_DF] &&
+                                               d2_vipt_preread && dcache_vipt_probe_accepted;
+                        // Unconditionally preload reuse regs (unused when e_leg_probed_r==0; cuts reuse_c off 36 FFs' ena!)
+                        e_seg_fault_r  <= 1'b0;
+                        e_st_tlb_ok_r  <= (ex_uop.sec_op == SEC_PUSH) ? !ss_wr_is_vga_r : !rep_es_is_vga_r;
+                        e_st_vga_ok_r  <= (ex_uop.sec_op == SEC_PUSH) ?  ss_wr_is_vga_r :  rep_es_is_vga_r;
+                        e_is_vga_r     <= (ex_uop.sec_op == SEC_PUSH) ?  ss_wr_is_vga_r :  rep_es_is_vga_r;
+                        e_phys_r       <= {(ex_uop.sec_op == SEC_PUSH) ? ss_wr_pfn_r : rep_es_pfn_r, sec_lin[11:0]};
+                    end
                 end
-            end
-            if (load_cand_ex) begin
-                logic cand_pri_wb_ok;
-                cand_pri_wb_ok       = (cand_uop_in.dst != REG_NONE) && (cand_uop_in.mem_op != MEM_RMW) && cand_dst_gpr;
-                ex_bits_base_r       <= cand_bits;
-                ex_sz_r              <= cand_sz;
-                ex_wb_sz_r           <= cand_wb_sz;
-                ex_sa_sz_r           <= cand_sa_sz;
-                ex_sa_gpr_r          <= cand_sa_gpr;
-                ex_sa_idx_r          <= cand_sa_idx;
-                ex_sa_sidx_r         <= cand_sa_sidx;
-                ex_sa_hi8_r          <= cand_sa_hi8;
-                ex_sa_sel_r          <= cand_sa_sel;
-                ex_sa_sub_r          <= cand_sa_sub;
-                ex_sb_gpr_r          <= cand_sb_gpr;
-                ex_sb_idx_r          <= cand_sb_idx;
-                ex_sb_hi8_r          <= cand_sb_hi8;
-                ex_sb_sel_r          <= cand_sb_sel;
-                ex_sb_sub_r          <= cand_sb_sub;
-                ex_bytes_r           <= cand_bytes;
-                ex_is_x87_prep_st_r  <= cand_is_x87_prep_st;
-                ex_wb_non_ptr_mask_r <= cand_wb_non_ptr_mask;
-                ex_is_latch_wb_r     <= cand_is_latch_wb;
-                ex_is_fast_shift_r   <= cand_is_fast_shift;
-                ex_is_eu2_op_r       <= cand_is_eu2_op;
-                ex_is_pm_op_r        <= cand_is_pm_op;
-                ex_is_multi_ex_r     <= cand_is_multi_ex;
-                ex_has_sec_wr_r      <= cand_has_sec_wr;
-                ex_is_br_op_r        <= cand_is_br_op;
-                ex_seg_or_sys_op_r   <= cand_seg_or_sys_op;
-                ex_fsh_use_cl_r      <= cand_fsh_use_cl;
-                ex_fsh_right_r       <= cand_fsh_right;
-                ex_fsh_rot_r         <= cand_fsh_rot;
-                ex_fsh_shxd_r        <= cand_fsh_shxd;
-                ex_fsh_sar_r         <= cand_fsh_sar;
-                ex_fsh_imm_cnt_r     <= cand_fsh_imm_cnt;
-                ex_fsh_hi_sel_r      <= cand_fsh_hi_sel;
-                ex_fsh_lo_sel_r      <= cand_fsh_lo_sel;
-                ex_fsh_gmask_r       <= (cand_is_fast_shift && cand_pri_wb_ok) ? (8'd1 << cand_dst_idx) : 8'd0;
-                ex_pri_wb_gmask_r    <= cand_pri_wb_ok ? (8'd1 << cand_dst_idx) : 8'd0;
-                ex_eff_op_r          <= cand_eff_op;
-                ex_alu_is_sub_r      <= cand_alu_is_sub;
-                ex_alu_use_cf_r      <= cand_alu_use_cf;
-                ex_is_cmpxchg_r      <= cand_is_cmpxchg;
-                ex_seg_lin_r         <= cand_slin;
-                ex_eff_seg_r         <= cand_sidx;
-                ex_is_load_mem_r     <= cand_is_load_mem;
-                ex_is_pure_load_r    <= cand_is_pure_load;
-                ex_pure_load_gmask_r <= (cand_is_pure_load && cand_dst_gpr) ? (8'd1 << cand_dst_idx) : 8'd0;
-                ex_dst_hi8_r         <= cand_dst_hi8;
-                ex_load_fmt_r        <= cand_load_fmt;
-                ex_adv_esi_r         <= cand_aesi;
-                ex_adv_edi_r         <= cand_aedi;
+
+                // synthesis translate_off
+                if (load_cand_ex !== load_cand_dec_w) begin
+                    $fatal(1, "z486: load_cand_ex=%0b != load_cand_dec_w=%0b in state=%0d",
+                           load_cand_ex, load_cand_dec_w, ex_state);
+                end
+                // synthesis translate_on
+                if (load_cand_dec_w) begin
+                    ex_dec_r              <= cand_dec;
+                    ex_dec_r.rel_tgt      <= ex_dec_r.rel_tgt;
+                end
+                if (load_cand_rel_w) begin
+                    ex_dec_r.rel_tgt      <= cand_dec.rel_tgt;
+                end
+                if (load_cand_aux_w) begin
+                    ex_sa_idx_r   <= cand_sa_idx;
+                    ex_dst_pwh0_r <= cand_pwh0;
+                    ex_sp_delta_r <= cand_e_sp_delta;
+                end
+
+                // Single unified mem_val_r formatter & load port (data mux driven strictly by pure FFs, decoupled from m_to_e_fire!)
+                if (mem_val_mode != 2'd0) begin
+                    logic [31:0] mv_raw_c;
+                    logic [2:0]  mv_fmt_c;
+                    logic [3:0]  mv_mop_c;
+                    logic [1:0]  mv_sz_c;
+                    logic        mv_src_auth_c, mv_src_run_c, mv_src_m_c, mv_is_pure_c, mv_is_raw_c;
+                    logic        mv_m_raw_c;
+                    mv_src_auth_c = (ex_state == EX_AUTH_RD) && !cur_is_pure_load;
+                    mv_src_run_c  = ((ex_state == EX_RUN) && !e_vipt_ok && (cur_is_load_mem || cur_is_rmw)) ||
+                                    ((ex_state == EX_SEC_WR) && rep_pipe_r);
+                    mv_src_m_c    = !mv_src_auth_c && !mv_src_run_c;
+                    mv_m_raw_c    = m_is_rmw_w || (m_r.uop.sec_op == SEC_PUSH) ||
+                                    (m_r.uop.sec_op == SEC_ST_EDI) || (m_r.uop.eu_sel == EU_X87);
+                    // synthesis translate_off
+                    if ((mv_src_auth_c ? 2'd2 : mv_src_run_c ? 2'd1 : 2'd3) !== mem_val_mode) begin
+                        $fatal(1, "z486: mem_val_mode=%0d != pure-FF src (auth=%0b run=%0b) state=%0d",
+                               mem_val_mode, mv_src_auth_c, mv_src_run_c, ex_state);
+                    end
+                    // synthesis translate_on
+                    mv_raw_c     = mv_src_m_c    ? m_eff_rdata :
+                                   mv_src_auth_c ? mmu_auth_rdata64[31:0] : ex_vipt_rdata;
+                    mv_is_pure_c = mv_src_m_c    ? m_r.dec.is_pure_load :
+                                   (mv_src_run_c && !(ex_state == EX_SEC_WR)) ? cur_is_pure_load : 1'b0;
+                    mv_is_raw_c  = mv_src_m_c    ? mv_m_raw_c :
+                                   mv_src_run_c  ? (((ex_state == EX_SEC_WR) && rep_pipe_r) || cur_is_rmw || cur_is_load_to_sec) : 1'b0;
+                    mv_mop_c     = mv_src_m_c    ? m_r.uop.mem_op : ex_uop.mem_op;
+                    mv_sz_c      = mv_src_m_c    ? m_r.dec.sz : ex_sz_r;
+                    if (mv_is_pure_c) begin
+                        mv_fmt_c = mv_src_m_c ? m_r.dec.load_fmt : ex_load_fmt_r;
+                    end else if (mv_is_raw_c) begin
+                        mv_fmt_c = 3'd0;
+                    end else begin
+                        case (mv_mop_c)
+                            MEM_LOAD_ZEXT8:  mv_fmt_c = 3'd1;
+                            MEM_LOAD_SEXT8:  mv_fmt_c = (mv_sz_c == 2'd1) ? 3'd5 : 3'd2;
+                            MEM_LOAD_ZEXT16: mv_fmt_c = 3'd3;
+                            MEM_LOAD_SEXT16: mv_fmt_c = 3'd4;
+                            MEM_POP:         mv_fmt_c = (mv_sz_c == 2'd1) ? 3'd3 : 3'd0;
+                            default:         mv_fmt_c = 3'd0;
+                        endcase
+                    end
+                    case (mv_fmt_c)
+                        3'd1:    mem_val_r <= {24'd0, mv_raw_c[7:0]};
+                        3'd2:    mem_val_r <= {{24{mv_raw_c[7]}}, mv_raw_c[7:0]};
+                        3'd3:    mem_val_r <= {16'd0, mv_raw_c[15:0]};
+                        3'd4:    mem_val_r <= {{16{mv_raw_c[15]}}, mv_raw_c[15:0]};
+                        3'd5:    mem_val_r <= {16'd0, {8{mv_raw_c[7]}}, mv_raw_c[7:0]};
+                        default: mem_val_r <= mv_raw_c;
+                    endcase
+                end
+
+                // Squash only ~10 control FFs when speculative OP_JCC_REL or RSB-miss OP_RET_NEAR chaining mispredicts
+                if (e_can_chain_m &&
+                    (((ex_uop.op == OP_JCC_REL) && (ex_mar_cc_true != ex_pred_taken)) ||
+                     ((ex_state == EX_EXEC_CORE) && (ex_uop.op == OP_RET_NEAR) &&
+                      ex_pred_taken && (ret_br_tgt_w != ex_pred_tgt)))) begin
+                    ex_state       <= EX_IDLE;
+                    i_issue        <= 1'b0;
+                    EIP            <= ret_final_eip;
+                    inhibit_irq    <= 1'b0;
+                    inhibit_tf     <= 1'b0;
+                    rep_active     <= 1'b0;
+                    use_ms_cand_r  <= 1'b0;
+                    e_from_m_r     <= 1'b0;
+                    e_leg_probed_r <= 1'b0;
+                    m_valid_r      <= 1'b0;
+                    m_first_cyc_r  <= 1'b0;
+                end
             end
         end
     end
@@ -4876,11 +6223,6 @@ module z486
             if (use_ms_cand_r !== ref_umc) begin
                 $fatal(1, "z486: use_ms_cand_r=%0d != ref=%0d in state=%0d uop_end=%0d",
                        use_ms_cand_r, ref_umc, ex_state, ex_uop.uop_end);
-            end
-        end
-        if (reset_n && ((ex_state != EX_IDLE) || iq_valid)) begin
-            if (cand_ea_ctl !== z486_predecode_ea_ctl(cand_mar_in)) begin
-                $fatal(1, "z486: cand_ea_ctl=%h != ref=%h", cand_ea_ctl, z486_predecode_ea_ctl(cand_mar_in));
             end
         end
         if (reset_n && (ex_state != EX_IDLE) && (ex_state != EX_MSROM_ADDR) && (ex_state != EX_MSROM_LAT)) begin
@@ -4898,38 +6240,120 @@ module z486
         if (reset_n && (ex_state != EX_IDLE) && (ex_state != EX_MSROM_ADDR) && (ex_state != EX_MSROM_LAT) &&
             (ex_state != EX_PM_WAIT) && (ex_state != EX_INTA_WAIT)) begin
             logic [31:0] ref_sa, ref_sb;
-            logic [2:0]  ref_sidx;
+            logic [2:0]  ref_sidx, ref_sb_idx_u;
+            logic        ref_sb_gpr, ref_sb_hi8_u;
             ref_sidx = (ex_uop.src_a == REG_MAR_SREG) ? ex_mar.sreg_idx : 3'(ex_uop.src_a - REG_ES);
+            decode_reg_dst_fn(eff_src_b_code_fn(ex_uop), (ex_sz_r == 2'd0), ex_mar, ref_sb_gpr, ref_sb_idx_u, ref_sb_hi8_u);
             ref_sa = read_src_a_fn(ex_sa_gpr_r, ex_sa_idx_r, ex_sa_hi8_r, ex_sa_sz_r,
                                    ex_uop.src_a, mem_val_r, ex_uop.imm15,
-                                   ex_mar, gpr, segs[ref_sidx].sel, t, tmpa, tmp_sel,
+                                   ex_mar, gm, segs[ref_sidx].sel, t, tmpa, tmp_sel,
                                    macro_eip, cur_next_eip_raw, cur_cs32_now, CR0);
-            ref_sb = read_src_b_fn(ex_sb_gpr_r, ex_sb_idx_r, ex_sb_hi8_r, ex_sz_r,
+            ref_sb = read_src_b_fn(ref_sb_gpr, ex_sb_idx_r, ex_sb_hi8_r, ex_sz_r,
                                    eff_src_b_code_fn(ex_uop), mem_val_r, ex_uop.imm15,
-                                   ex_mar, gpr, t, cur_next_eip_raw, cur_cs32_now, EFLAGS[EFL_BIT_DF]);
+                                   ex_mar, gm, t, cur_next_eip_raw, cur_cs32_now, EFLAGS[EFL_BIT_DF]);
+            if (ex_next_eip_raw_r !== (macro_eip + {28'd0, ex_mar.insn_len})) begin
+                $fatal(1, "z486: ex_next_eip_raw_r=%h != macro_eip+len=%h state=%0d",
+                       ex_next_eip_raw_r, macro_eip + {28'd0, ex_mar.insn_len}, ex_state);
+            end
+            if (ex_cs_meip_blk_r !== (segs[ZSEG_CS].base[31:5] + macro_eip[31:5])) begin
+                $fatal(1, "z486: ex_cs_meip_blk_r=%h != cs+meip=%h state=%0d",
+                       ex_cs_meip_blk_r, segs[ZSEG_CS].base[31:5] + macro_eip[31:5], ex_state);
+            end
+            if ((ex_state == EX_EXEC_CORE) && (ex_uop.op == OP_RET_NEAR) && !cur_is_latch_wb &&
+                !((cs_limit == 32'hFFFF_FFFF) || (!ex_mar.osz32 && (cs_limit >= 32'h0000_FFFF)))) begin
+                $fatal(1, "z486: fast RET_NEAR with insufficient cs_limit=%h osz32=%0b", cs_limit, ex_mar.osz32);
+            end
+            if (((ex_state == EX_PRI_WR) || (ex_state == EX_SEC_WR) || (ex_state == EX_SEC_WAIT)) &&
+                pri_br_res_r && pri_br_taken_r && !pri_fault_r && !pri_force_flush_r &&
+                (pri_br_tgt_eq_r !== (pri_br_tgt_r == ex_pred_tgt))) begin
+                $fatal(1, "z486: pri_br_tgt_eq_r=%0d != (pri_br_tgt_r==ex_pred_tgt) state=%0d", pri_br_tgt_eq_r, ex_state);
+            end
+            if (!use_raw_gpr) begin
+                logic signed [5:0] ref_sp_d;
+                if (ex_uop.sec_op == SEC_PUSH || ex_uop.mem_op == MEM_PUSH) ref_sp_d = -$signed({2'b00, cur_bytes});
+                else if (ex_uop.mem_op == MEM_POP)                          ref_sp_d = $signed({2'b00, cur_bytes});
+                else                                                        ref_sp_d = 6'sd0;
+                if (ex_sp_delta_r !== ref_sp_d) begin
+                    $fatal(1, "z486: ex_sp_delta_r=%0d != ref=%0d state=%0d", ex_sp_delta_r, ref_sp_d, ex_state);
+                end
+            end
             if ((cur_src_a !== ref_sa) || (cur_src_b !== ref_sb)) begin
                 $fatal(1, "z486: src mismatch sa=%h (ref %h) sb=%h (ref %h) op=%0d sa_code=%0d sb_code=%0d",
                        cur_src_a, ref_sa, cur_src_b, ref_sb, ex_uop.op, ex_uop.src_a, eff_src_b_code_fn(ex_uop));
             end
+            if (((ex_state == EX_RUN && !x87_need_pre && !cur_is_load_mem && !cur_is_rmw &&
+                  !cur_is_probe_w && !cur_is_io_mem && !cur_is_fast_shift && !x87_fast_reg_fire && !x87_fast_fnstsw_fire) ||
+                 (ex_state == EX_EXEC_CORE && !x87_fast_m32_fire && !cur_is_pure_load)) &&
+                !cur_is_multi_ex && !cur_is_latch_wb) begin
+                if (fast_gp_fault_c !== core_do_fault_c) begin
+                    $fatal(1, "z486: fast_gp_fault_c=%0d != core_do_fault_c=%0d op=%0d imm=%0h",
+                           fast_gp_fault_c, core_do_fault_c, ex_uop.op, ex_uop.imm15);
+                end
+                if (!fast_gp_fault_c &&
+                    ((fast_br_res_c !== core_br_res_c) || (fast_br_tk_c !== core_br_tk_c) ||
+                     (fast_br_ind_c !== core_br_ind_c) || (fast_br_tk_c && (fast_br_tgt_c !== core_br_tgt_c)) ||
+                     (fast_force_fl_c !== core_force_fl_c) || (core_hlt_next_c !== halted))) begin
+                    $fatal(1, "z486: fast_br/fl mismatch op=%0d imm=%0h", ex_uop.op, ex_uop.imm15);
+                end
+            end
         end
-        if (reset_n && (ex_vipt_load_req || ex_vipt_store_req)) begin
+        if (reset_n && iq_valid && !iq_is_msrom && !iq_any_fault) begin
+            if ((iq_uop.mem_op != MEM_NONE && iq_uop.mem_op != MEM_IO_RD && iq_uop.mem_op != MEM_IO_WR) &&
+                (iq_fast_amode !== iq_uop.addr_mode)) begin
+                $fatal(1, "z486: iq_fast_amode=%0d != iq_uop.addr_mode=%0d 0f=%0d opc=%02h mod=%0d reg=%0d grp=%0d",
+                       iq_fast_amode, iq_uop.addr_mode, iq_mar.pfx_0f, iq_mar.opcode,
+                       iq_mar.mod, iq_mar.reg_f, iq_mar.grp_valid);
+            end
+            if ((iq_uop.mem_op != MEM_NONE && iq_uop.mem_op != MEM_IO_RD && iq_uop.mem_op != MEM_IO_WR) &&
+                (iq_fast_seg_sel !== iq_uop.seg_sel)) begin
+                $fatal(1, "z486: iq_fast_seg_sel=%0d != iq_uop.seg_sel=%0d 0f=%0d opc=%02h",
+                       iq_fast_seg_sel, iq_uop.seg_sel, iq_mar.pfx_0f, iq_mar.opcode);
+            end
+            if (iq_fast_is_push !== (iq_uop.mem_op == MEM_PUSH)) begin
+                $fatal(1, "z486: iq_fast_is_push=%0d != MEM_PUSH 0f=%0d opc=%02h",
+                       iq_fast_is_push, iq_mar.pfx_0f, iq_mar.opcode);
+            end
+            if (iq_fast_is_leave !== (iq_uop.op == OP_LEAVE)) begin
+                $fatal(1, "z486: iq_fast_is_leave=%0d != OP_LEAVE 0f=%0d opc=%02h",
+                       iq_fast_is_leave, iq_mar.pfx_0f, iq_mar.opcode);
+            end
+        end
+        if (reset_n && vipt_owner_is_m && e_needs_vipt_probe) begin
+            $fatal(1, "z486: vipt_owner_is_m conflict with E in state=%0d e_from_m_r=%0d", ex_state, e_from_m_r);
+        end
+        if (reset_n && !vipt_owner_is_m && !rep_pipe_vipt_en && e_needs_vipt_probe) begin
             if (ex_vipt_seg_r != ((ex_state == EX_SEC_WR) ? sec_seg : cur_eff_seg)) begin
                 $fatal(1, "z486: ex_vipt_seg_r=%0d != expected=%0d in state=%0d",
                        ex_vipt_seg_r, (ex_state == EX_SEC_WR) ? sec_seg : cur_eff_seg, ex_state);
             end
             if ((ex_vipt_ssel_hi_r  !== segs[ex_vipt_seg_r].sel[15:2]) ||
                 (ex_vipt_sflags_r   !== segs[ex_vipt_seg_r].flags)     ||
-                (ex_vipt_slim_raw_r !== segs[ex_vipt_seg_r].limit_raw) ||
-                (ex_vipt_end_off_r  !== ({1'b0, cur_mem_off} + {29'd0, ex_vipt_bytes} - 33'd1))) begin
+                (ex_vipt_slim_raw_r !== segs[ex_vipt_seg_r].limit_raw)) begin
                 $fatal(1, "z486: ex_vipt_s* mismatch for seg=%0d in state=%0d", ex_vipt_seg_r, ex_state);
             end
+        end
+        if (reset_n && vipt_active_w && (ex_vipt_bytes == 4'd0)) begin
+            $fatal(1, "z486: ex_vipt_bytes==0 while vipt_active_w in state=%0d!", ex_state);
+        end
+        if (reset_n && m_first_cyc_r && !m_valid_r) begin
+            $fatal(1, "z486: m_first_cyc_r=1 while m_valid_r=0 in state=%0d!", ex_state);
+        end
+        if (reset_n && rep_pipe_r &&
+            !((ex_state == EX_SEC_WR) && e_vipt_ok && rep_active && rep_ds_valid_r && !dr7_any_en_r &&
+              !rep_ds_next_lin_lo_r[12] && !rep_ds_next_off_lo_r[12] && (rep_ds_next_off_lo_r[11:3] != 9'h1FF) &&
+              (ex_uop.sec_op == SEC_ST_EDI) && !EFLAGS[EFL_BIT_DF])) begin
+            $fatal(1, "z486: rep_pipe_r=1 invariant violated in state=%0d e_vipt_ok=%0b rep=%0b sec=%0d lin_lo=%04x off_lo=%04x",
+                   ex_state, e_vipt_ok, rep_active, ex_uop.sec_op, rep_ds_next_lin_lo_r, rep_ds_next_off_lo_r);
+        end
+        if (reset_n && e_m_exact_fwd && m_raw_seg_fault) begin
+            $fatal(1, "z486: e_m_exact_fwd fired with m_raw_seg_fault!");
         end
     end
     // synthesis translate_on
 
 
     // =========================================================================
-    // Hardware Debugger Tap (`hw_dbg_*`, matching z486 1.x register map)
+    // Hardware Debugger Tap (`hw_dbg_*`)
     // =========================================================================
     generate
         if (ENABLE_HW_DEBUG) begin : gen_hw_dbg
@@ -4945,7 +6369,7 @@ module z486
                     5'h06: hw_dbg_mux = ESI;
                     5'h07: hw_dbg_mux = EDI;
                     5'h08: hw_dbg_mux = EIP;
-                    5'h09: hw_dbg_mux = EFLAGS;
+                    5'h09: hw_dbg_mux = eflags_arch;
                     5'h0A: hw_dbg_mux = {CS, ES};
                     5'h0B: hw_dbg_mux = {DS, SS};
                     5'h0C: hw_dbg_mux = {GS, FS};
@@ -4965,7 +6389,7 @@ module z486
                                          d2_valid, d2_ready, throttle_hold, rep_active,
                                          i_issue, i_first, eu2_busy, x87_busy, pm_busy, 1'b0};
                     5'h16: hw_dbg_mux = {16'd0, dcache_wr_ready, dcache_vipt_probe_ready, fast_store_valid,
-                                         ex_vipt_hit, mmu_auth_req, mmu_auth_done, mmu_auth_fault,
+                                         e_vipt_ok, mmu_auth_req, mmu_auth_done, mmu_auth_fault,
                                          dcache_req_valid, dcache_req_accepted, dcache_req_complete,
                                          dcache_read_complete, io, write, ready, valid, inta};
                     5'h17: hw_dbg_mux = {16'd0, icache_req_complete, icache_req_accepted, icache_req_valid,
@@ -5005,14 +6429,39 @@ module z486
     endgenerate
 
     // synthesis translate_off
-    // Co-simulation taps for z486_MiSTer/z486_mister_sim.sv (sampled on !clk_sys before rising edge)
-    wire        cosim_issue_now     = can_accept_d2 && !iq_any_fault &&
-                                      ((ex_state == EX_IDLE) ||
-                                       (ret_fire && ex_uop.uop_end && !((ret_take_tf || ret_take_db) && !single_step)));
-    wire [31:0] cosim_issue_eip_now = iq_macro_eip;
+    // Co-simulation taps for full-system simulation (sampled on !clk_sys before rising edge)
+    wire        cosim_zf_now        = (ex_sz_r == 2'd0) ? (fres_next_c[7:0]  == 8'd0)  :
+                                      (ex_sz_r == 2'd1) ? (fres_next_c[15:0] == 16'd0) :
+                                                          (fres_next_c       == 32'd0);
+    wire        cosim_sf_now        = (ex_sz_r == 2'd0) ? fres_next_c[7]  :
+                                      (ex_sz_r == 2'd1) ? fres_next_c[15] : fres_next_c[31];
+    wire        cosim_pf_now        = ~(^fres_next_c[7:0]);
+    wire [31:0] cosim_ret_efl_now   = ret_upd_szp
+                                    ? ((ret_efl_final & ~32'h0000_00C4) |
+                                       (cosim_zf_now ? 32'h40 : 32'd0) |
+                                       (cosim_sf_now ? 32'h80 : 32'd0) |
+                                       (cosim_pf_now ? 32'h04 : 32'd0))
+                                    : ret_efl_final;
+    logic [31:0] cosim_ecx_ret_c;
+    always_comb begin
+        cosim_ecx_ret_c = ptr_mod[1] ? ecx_dec_asz_w : gm[1];
+        if (pwh1_next_c[3]) cosim_ecx_ret_c[7:0]   = lw1_next_c[7:0];
+        if (pwh1_next_c[4]) cosim_ecx_ret_c[15:8]  = lw1_next_c[15:8];
+        if (pwh1_next_c[5]) cosim_ecx_ret_c[31:16] = lw1_next_c[31:16];
+        if (pwh0_next_c[3]) cosim_ecx_ret_c[7:0]   = lw0_next_c[7:0];
+        if (pwh0_next_c[4]) cosim_ecx_ret_c[15:8]  = lw0_next_c[15:8];
+        if (pwh0_next_c[5]) cosim_ecx_ret_c[31:16] = lw0_next_c[31:16];
+    end
+    wire        cosim_can_chain_now = ret_fire && ex_uop.uop_end && !ret_need_fl &&
+                                      !((ret_take_tf || ret_take_db) && !single_step);
+    wire        cosim_m_issue_now   = m_to_e_fire && ((ex_state == EX_IDLE) || cosim_can_chain_now);
+    wire        cosim_ag_issue_now  = !m_to_e_fire && ag_to_e_fire && (iq_fetch_fkind == 2'd0) && !iq_bp_fault &&
+                                      ((ex_state == EX_IDLE) || cosim_can_chain_now);
+    wire        cosim_issue_now     = cosim_m_issue_now || cosim_ag_issue_now;
+    wire [31:0] cosim_issue_eip_now = cosim_m_issue_now ? m_r.macro_eip : iq_macro_eip;
     wire [15:0] cosim_issue_cs_now  = CS;
-    wire [31:0] cosim_eflags_now    = (ex_state == EX_IDLE) ? EFLAGS : ret_efl_final;
-    wire [31:0] cosim_ecx_now       = gpr_we[1] ? gpr_cand[1] : gpr[1];
+    wire [31:0] cosim_eflags_now    = (ex_state == EX_IDLE) ? eflags_arch : cosim_ret_efl_now;
+    wire [31:0] cosim_ecx_now       = pm_gpr_mod[1] ? pm_gpr_val_c[1] : (ret_fire ? cosim_ecx_ret_c : gm[1]);
     wire        cosim_rpti_now      = ((ex_state == EX_RUN) && x87_need_pre && x87_pre_irq_abort) ||
                                       ((ex_state == EX_X87_WAIT) && x87_done && x87_irq_abort);
     // synthesis translate_on

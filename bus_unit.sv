@@ -66,6 +66,7 @@ module bus_unit
     output logic icache_mem_resp_valid,
     output logic icache_mem_line_resp_valid,
     output logic ext_valid_r,
+    output logic dcache_write_inflight,
     output logic direct_rd_pending,
     output logic dcache_read_pending,
     output logic icache_read_pending,
@@ -108,13 +109,26 @@ assign icache_read_pending = (icache_rd_pending != 8'd0);
 // DSP command lets DMA consume it.  VGA memory already bypasses the posted
 // queue, so direct VGA accesses remain mutually ordered without draining
 // unrelated normal-RAM stores first.
-wire direct_req_ordered = dcache_req_is_vga_mem || dcache_stores_drained;
+// Non-DMA VGA register ports (0x3B0-0x3DF) and IDE PIO data ports (0x1F0/0x170)
+// never trigger SDRAM bus-master DMA, so they do not need to drain the SDRAM
+// posted store queue first (VGA I/O ordering vs posted VGA writes is enforced
+// in main_memory/iobus_adapter via vga_wr_pending).
+wire io_no_dma_port = dcache_req_is_io && (
+    (dcache_req_phys_addr[15:4] == 12'h03B) ||
+    (dcache_req_phys_addr[15:4] == 12'h03C) ||
+    (dcache_req_phys_addr[15:4] == 12'h03D) ||
+    (dcache_req_phys_addr[15:2] == 14'h007C) ||
+    (dcache_req_phys_addr[15:2] == 14'h005C)
+);
+wire direct_req_ordered = dcache_req_is_vga_mem || io_no_dma_port || dcache_stores_drained;
 wire ext_direct_req = dcache_direct_req && direct_req_ordered &&
                       !direct_rd_pending &&
                       !dcache_read_pending && !icache_read_pending;
 wire ext_dcache_req = dcache_mem_valid && !ext_direct_req &&
-                      !direct_rd_pending && !icache_read_pending;
-wire ext_icache_req = icache_mem_valid && !ext_direct_req && !ext_dcache_req &&
+                      !direct_rd_pending && !dcache_read_pending &&
+                      !icache_read_pending;
+wire ext_icache_req = icache_mem_valid && dcache_stores_drained &&
+                      !ext_direct_req && !ext_dcache_req &&
                       !direct_rd_pending && !dcache_read_pending;
 
 localparam [1:0] EXT_SRC_NONE   = 2'd0;
@@ -133,9 +147,14 @@ logic        ext_write_r;
 logic        ext_io_r;
 logic        ext_inta_r;
 
-wire ext_direct_accept = ext_valid_r && ready && (ext_src_r == EXT_SRC_DIRECT);
-wire ext_dcache_accept = ext_valid_r && ready && (ext_src_r == EXT_SRC_DCACHE);
-wire ext_icache_accept = ext_valid_r && ready && (ext_src_r == EXT_SRC_ICACHE);
+assign dcache_write_inflight = ext_valid_r && ext_write_r &&
+                               (ext_src_r == EXT_SRC_DCACHE);
+
+wire bus_can_pipe_dcache = !ext_valid_r || (ready && dcache_write_inflight);
+wire dcache_wr_accept    = bus_can_pipe_dcache && ext_dcache_req && dcache_mem_write;
+wire ext_direct_accept   = ext_valid_r && ready && (ext_src_r == EXT_SRC_DIRECT);
+wire ext_dcache_rd_accept= ext_valid_r && ready && (ext_src_r == EXT_SRC_DCACHE) && !ext_write_r;
+wire ext_icache_accept   = ext_valid_r && ready && (ext_src_r == EXT_SRC_ICACHE);
 wire direct_rd_resp_now = resp_valid &&
                           (direct_rd_pending || (ext_direct_accept && !ext_write_r));
 
@@ -173,7 +192,7 @@ assign write      = ext_valid_r && ext_write_r;
 assign io         = ext_valid_r && ext_io_r;
 assign inta       = ext_valid_r && ext_inta_r;
 
-assign dcache_mem_ready = ext_dcache_accept;
+assign dcache_mem_ready = dcache_mem_write ? dcache_wr_accept : ext_dcache_rd_accept;
 assign icache_mem_ready = ext_icache_accept;
 assign dcache_mem_resp_valid = dcache_read_pending && resp_valid;
 assign icache_mem_resp_valid = icache_read_pending && resp_valid;
@@ -196,16 +215,30 @@ always_ff @(posedge clk) begin
         icache_rd_pending <= 8'd0;
         direct_rd_pending <= 1'b0;
     end else begin
-        // Data is speculative until ext_src_r selects its registered owner.
-        // Capturing both sources unconditionally prevents request arbitration
-        // and live translation from becoming clock-enable muxes on dout.
-        ext_direct_dout_r <= dcache_direct_wdata;
-        ext_dcache_dout_r <= dcache_mem_din;
+        // Hold write data stable while an external request is stalled (!ready);
+        // capture freely whenever idle or completing on this edge.
+        if (!ext_valid_r || ready) begin
+            ext_direct_dout_r <= dcache_direct_wdata;
+            ext_dcache_dout_r <= dcache_mem_din;
+        end
 
         if (ext_valid_r) begin
             if (ready) begin
-                ext_valid_r <= 1'b0;
-                ext_src_r <= EXT_SRC_NONE;
+                if (dcache_write_inflight && ext_dcache_req) begin
+                    // Back-to-back dcache store drain (or store -> fill read)
+                    // at 1 request/clock with zero dead bus cycle.
+                    ext_valid_r <= 1'b1;
+                    ext_src_r <= EXT_SRC_DCACHE;
+                    ext_addr_r <= dcache_mem_addr[31:2];
+                    ext_be_r <= dcache_mem_be;
+                    ext_burstcount_r <= dcache_mem_burstcount;
+                    ext_write_r <= dcache_mem_write;
+                    ext_io_r <= 1'b0;
+                    ext_inta_r <= 1'b0;
+                end else begin
+                    ext_valid_r <= 1'b0;
+                    ext_src_r <= EXT_SRC_NONE;
+                end
             end
         end else if (ext_direct_req) begin
             ext_valid_r <= 1'b1;
@@ -236,15 +269,15 @@ always_ff @(posedge clk) begin
             ext_inta_r <= 1'b0;
         end
 
-        if (ext_dcache_accept && !dcache_mem_write)
-            dcache_rd_pending <= dcache_mem_burstcount;
+        if (ext_dcache_rd_accept)
+            dcache_rd_pending <= ext_burstcount_r;
         else if (dcache_read_pending && line_resp_valid)
             dcache_rd_pending <= 8'd0;
         else if (dcache_read_pending && resp_valid)
             dcache_rd_pending <= dcache_rd_pending - 8'd1;
 
         if (ext_icache_accept)
-            icache_rd_pending <= icache_mem_burstcount;
+            icache_rd_pending <= ext_burstcount_r;
         else if (icache_read_pending && line_resp_valid)
             icache_rd_pending <= 8'd0;
         else if (icache_read_pending && resp_valid)

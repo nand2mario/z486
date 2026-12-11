@@ -46,20 +46,18 @@ typedef enum logic [3:0] {
     PW_WAIT_PTE,        // Wait for PTE data
     PW_CHECK_PERM,      // Check permissions before write-back
     PW_WRITE_PDE,       // Write back PDE with ACCESSED bit
-    PW_WAIT_WR_PDE,     // Wait for PDE write completion
     PW_WRITE_PTE,       // Write back PTE with ACCESSED (+ DIRTY if write)
-    PW_WAIT_WR_PTE,     // Wait for PTE write completion
     PW_DONE,            // Walk complete (success, after write-back)
     PW_FAULT            // Walk complete (fault, no write-back)
 } pw_state_t;
 
 pw_state_t state, next_state;
 
-// Latched request parameters
-reg [31:0] saved_linear;
+// Latched request parameters (only VPN[19:0] and CR3[31:12] PFN are needed)
+reg [19:0] saved_vpn;
 reg        saved_is_write;
 reg [1:0]  saved_cpl;
-reg [31:0] saved_cr3;
+reg [19:0] saved_cr3_pfn;
 reg        saved_wp;
 
 // Page directory entry and page table entry
@@ -69,11 +67,11 @@ reg [31:0] pte;
 localparam bit TRACE_PAGING_EN = 1'b0;
 
 // Linear address components
-wire [9:0] dir_index   = saved_linear[31:22];   // Page directory index
-wire [9:0] table_index = saved_linear[21:12];   // Page table index
+wire [9:0] dir_index   = saved_vpn[19:10];   // Page directory index
+wire [9:0] table_index = saved_vpn[9:0];     // Page table index
 
 // PDE address = CR3[31:12] | dir_index << 2
-wire [31:0] pde_addr = {saved_cr3[31:12], dir_index, 2'b00};
+wire [31:0] pde_addr = {saved_cr3_pfn, dir_index, 2'b00};
 
 // PTE address = PDE[31:12] | table_index << 2
 wire [31:0] pte_addr = {pde[31:12], table_index, 2'b00};
@@ -82,12 +80,17 @@ wire [31:0] pte_addr = {pde[31:12], table_index, 2'b00};
 wire pde_present  = pde[PTE_P];
 wire pde_writable = pde[PTE_RW];
 wire pde_user     = pde[PTE_US];
+wire pde_accessed = pde[PTE_A];
 
 wire pte_present  = pte[PTE_P];
 wire pte_writable = pte[PTE_RW];
 wire pte_user     = pte[PTE_US];
 wire pte_dirty    = pte[PTE_D];
 wire pte_accessed = pte[PTE_A];
+
+// Skip redundant A/D write-backs when bits already satisfy the access
+wire need_wr_pde  = !pde_accessed;
+wire need_wr_pte  = !pte_accessed || (saved_is_write && !pte_dirty);
 
 // Combined permissions (most restrictive of PDE and PTE)
 wire combined_writable = pde_writable & pte_writable;
@@ -104,10 +107,10 @@ wire write_access_ok = !saved_is_write ||
 always_ff @(posedge clk or negedge reset_n) begin
     if (!reset_n) begin
         state <= PW_IDLE;
-        saved_linear <= 32'h0;
+        saved_vpn <= 20'h0;
         saved_is_write <= 1'b0;
         saved_cpl <= 2'b00;
-        saved_cr3 <= 32'h0;
+        saved_cr3_pfn <= 20'h0;
         saved_wp <= 1'b0;
         pde <= 32'h0;
         pte <= 32'h0;
@@ -116,10 +119,10 @@ always_ff @(posedge clk or negedge reset_n) begin
 
         // Latch request parameters at start
         if (state == PW_IDLE && walk_request) begin
-            saved_linear <= linear_addr;
+            saved_vpn <= linear_addr[31:12];
             saved_is_write <= is_write;
             saved_cpl <= cpl;
-            saved_cr3 <= cr3;
+            saved_cr3_pfn <= cr3[31:12];
             saved_wp <= wp_enable;
         end
 
@@ -172,27 +175,23 @@ always_comb begin
         end
 
         PW_CHECK_PERM: begin
-            // Permission check: only write back A/D bits if access is permitted
+            // Permission check: only write back A/D bits if access is permitted and needed
             if (!user_access_ok || !write_access_ok)
                 next_state = PW_FAULT;          // Protection fault, no write-back
+            else if (need_wr_pde)
+                next_state = PW_WRITE_PDE;      // Set PDE.A
+            else if (need_wr_pte)
+                next_state = PW_WRITE_PTE;      // Set PTE.A/D
             else
-                next_state = PW_WRITE_PDE;      // Permissions OK, write back A/D bits
+                next_state = PW_DONE;           // A/D already set; skip write-backs
         end
 
         PW_WRITE_PDE: begin
-            next_state = PW_WAIT_WR_PDE;
-        end
-
-        PW_WAIT_WR_PDE: begin
             if (mem_ready)
-                next_state = PW_WRITE_PTE;
+                next_state = need_wr_pte ? PW_WRITE_PTE : PW_DONE;
         end
 
         PW_WRITE_PTE: begin
-            next_state = PW_WAIT_WR_PTE;
-        end
-
-        PW_WAIT_WR_PTE: begin
             if (mem_ready)
                 next_state = PW_DONE;
         end
@@ -259,24 +258,11 @@ always_comb begin
             mem_wdata = pde | (32'h1 << PTE_A);  // Set ACCESSED bit
         end
 
-        PW_WAIT_WR_PDE: begin
-            mem_wr = 1'b1;
-            mem_addr = pde_addr;
-            mem_wdata = pde | (32'h1 << PTE_A);
-        end
-
         PW_WRITE_PTE: begin
             mem_wr = 1'b1;
             mem_addr = pte_addr;
             // Set ACCESSED, and DIRTY if this is a write access
             mem_wdata = pte | (32'h1 << PTE_A) | (saved_is_write ? (32'h1 << PTE_D) : 32'h0);
-        end
-
-        PW_WAIT_WR_PTE: begin
-            mem_wr = 1'b1;
-            mem_addr = pte_addr;
-            mem_wdata = pte | (32'h1 << PTE_A) |
-                        (saved_is_write ? (32'h1 << PTE_D) : 32'h0);
         end
 
         PW_DONE: begin

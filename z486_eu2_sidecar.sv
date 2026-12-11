@@ -31,257 +31,87 @@ module z486_eu2_sidecar (
 );
 
     typedef enum logic [2:0] {
-        S_IDLE     = 3'd0,
-        S_SHIFT_A  = 3'd1,
-        S_MUL_W    = 3'd2,
-        S_DIV_RUN  = 3'd3,
-        S_DIV_END  = 3'd4,
-        S_DIV_INIT = 3'd5,
-        S_SHIFT_B  = 3'd6
+        S_IDLE      = 3'd0,
+        S_SHIFT_A   = 3'd1,
+        S_MUL_W     = 3'd2,
+        S_DIV_RUN   = 3'd3,
+        S_DIV_END   = 3'd4,
+        S_DIV_INIT  = 3'd5,
+        S_SHIFT_B   = 3'd6,
+        S_SHIFT_RUN = 3'd7
     } state_t;
 
     state_t      state;
     logic [5:0]  op_r;
     logic [1:0]  sz_r;
-    logic [2:0]  mreg_r;
     logic [2:0]  fctl_r;
     logic        two_op_imul_r;
     logic [2:0]  sh_sop_r;
     logic        sh_is_shxd_r, sh_shxd_right_r;
     logic [31:0] a_r, b_r, c_r, efl_r;
 
-    // 2-stage funnel shifter pipeline registers (Stage A: coarse 5:1 byte shift -> Stage B: fine 8:1 bit shift + flags)
-    logic [39:0] sh_mid40_r;
-    logic [2:0]  sh_fine_r;
+    // Compact 1-bit/cycle iterative shift/rotate/SHLD/SHRD registers (fast reg shifts run 1c in z486.sv!)
     logic [4:0]  sh_cnt_r;
-    logic        sh_sc_rc_nz_r;
-    logic [31:0] sh_val_r;
-    logic        sh_sbit_r;
+    logic        sh_orig1_r, sh_orig_nz_r, sh_cf_r, sh_orig_msb_r;
 
     // -------------------------------------------------------------------------
-    // Registered 1-cycle Shift / Rotate / SHLD / SHRD Datapath
+    // Compact Iterative Shift / Rotate / SHLD / SHRD Flag & Result Evaluator
     // -------------------------------------------------------------------------
-    function automatic logic [3:0] mod9_5b(input logic [4:0] x);
-        begin
-            if (x >= 5'd27)      mod9_5b = 4'(x - 5'd27);
-            else if (x >= 5'd18) mod9_5b = 4'(x - 5'd18);
-            else if (x >= 5'd9)  mod9_5b = 4'(x - 5'd9);
-            else                 mod9_5b = x[3:0];
-        end
-    endfunction
-
     function automatic logic odd_par8_n(input logic [7:0] b);
         begin
             odd_par8_n = ~(^b);
         end
     endfunction
 
-    logic [39:0] sh_mid40_c;
-    logic [2:0]  sh_fine_c;
-    logic [4:0]  sh_cnt_c;
-    logic        sh_sc_rc_nz_c;
-    logic [31:0] sh_val_c;
-    logic        sh_sbit_c;
     logic [31:0] sh_res_comb;
     logic [31:0] sh_efl_comb;
     logic        sh_efl_we_comb;
 
-    // Stage A: build 66-bit funnel input + coarse byte-shift (5:1 mux)
     always_comb begin
-        logic [5:0]  sc_rc, fcnt;
-        logic [31:0] wmask, val, s_in, rep32, sval32;
-        logic [4:0]  cnt;
-        logic [65:0] fun66;
-        logic        sbit, cf_in;
-
-        wmask  = (sz_r == 2'd0) ? 32'h0000_00FF : (sz_r == 2'd1) ? 32'h0000_FFFF : 32'hFFFF_FFFF;
-        val    = a_r & wmask;
-        s_in   = b_r & wmask;
-        rep32  = (sz_r == 2'd0) ? {4{val[7:0]}} : (sz_r == 2'd1) ? {2{val[15:0]}} : val;
-        sbit   = (sz_r == 2'd0) ? val[7] : (sz_r == 2'd1) ? val[15] : val[31];
-        sval32 = sbit ? (val | ~wmask) : val;
-
-        cnt    = sh_is_shxd_r ? c_r[4:0] : b_r[4:0];
-        sc_rc  = (sz_r == 2'd0) ? {2'b00, mod9_5b(cnt)} :
-                 (sz_r == 2'd1) ? ((cnt >= 5'd17) ? {1'b0, cnt - 5'd17} : {1'b0, cnt}) :
-                                  {1'b0, cnt};
-
-        cf_in = efl_r[EFL_BIT_CF];
-        fun66 = 66'd0;
-        fcnt  = 6'd0;
-
-        if (sh_is_shxd_r) begin
-            if (!sh_shxd_right_r) begin
-                fun66 = (sz_r == 2'd2) ? {2'b00, val, s_in}
-                                       : {18'd0, val[15:0], s_in[15:0], s_in[15:0]};
-                fcnt  = 6'd32 - {1'b0, cnt};
-            end else begin
-                fun66 = (sz_r == 2'd2) ? {1'b0, s_in, val, 1'b0}
-                                       : {17'd0, s_in[15:0], s_in[15:0], val[15:0], 1'b0};
-                fcnt  = {1'b0, cnt};
-            end
-        end else begin
-            case (sh_sop_r)
-                3'd0: begin // ROL
-                    fun66 = {2'b00, rep32, rep32};
-                    fcnt  = 6'd32 - {1'b0, cnt};
-                end
-                3'd1: begin // ROR
-                    fun66 = {2'b00, rep32, rep32};
-                    fcnt  = {1'b0, cnt};
-                end
-                3'd2: begin // RCL
-                    if (sz_r == 2'd0) begin
-                        fun66 = {48'd0, cf_in, val[7:0], cf_in, val[7:0]};
-                        fcnt  = 6'd9 - sc_rc;
-                    end else if (sz_r == 2'd1) begin
-                        fun66 = {32'd0, cf_in, val[15:0], cf_in, val[15:0]};
-                        fcnt  = 6'd17 - sc_rc;
-                    end else begin
-                        fun66 = {cf_in, val[31:0], cf_in, val[31:0]};
-                        fcnt  = 6'd33 - sc_rc;
-                    end
-                end
-                3'd3: begin // RCR
-                    if (sz_r == 2'd0)      fun66 = {48'd0, val[7:0],  cf_in, val[7:0],  cf_in};
-                    else if (sz_r == 2'd1) fun66 = {32'd0, val[15:0], cf_in, val[15:0], cf_in};
-                    else                   fun66 = {       val[31:0], cf_in, val[31:0], cf_in};
-                    fcnt = sc_rc;
-                end
-                3'd4, 3'd6: begin // SHL / SAL
-                    fun66 = {2'b00, val, 32'd0};
-                    fcnt  = 6'd32 - {1'b0, cnt};
-                end
-                3'd5: begin // SHR
-                    fun66 = {33'd0, val, 1'b0};
-                    fcnt  = {1'b0, cnt};
-                end
-                default: begin // SAR
-                    fun66 = {{33{sbit}}, sval32, 1'b0};
-                    fcnt  = {1'b0, cnt};
-                end
-            endcase
-        end
-
-        // Coarse byte shift (fcnt[5:3] in 0..4 -> 40b 5:1 mux)
-        case (fcnt[5:3])
-            3'd0:    sh_mid40_c = fun66[39:0];
-            3'd1:    sh_mid40_c = fun66[47:8];
-            3'd2:    sh_mid40_c = fun66[55:16];
-            3'd3:    sh_mid40_c = fun66[63:24];
-            default: sh_mid40_c = {6'd0, fun66[65:32]};
-        endcase
-        sh_fine_c     = fcnt[2:0];
-        sh_cnt_c      = cnt;
-        sh_sc_rc_nz_c = (sc_rc != 6'd0);
-        sh_val_c      = val;
-        sh_sbit_c     = sbit;
-    end
-
-    // Stage B: fine bit shift (33b 8:1 mux) + result & flag evaluation from registered Stage A outputs
-    always_comb begin
-        logic [5:0]  bits_n;
-        logic [31:0] wmask, res;
-        logic [32:0] sh33;
-        logic        cf_in, cf, of_f, zf, sf, pf;
+        logic [31:0] res;
+        logic        cf, of_f, zf, sf, pf, new_msb, new_msb1;
         logic        upd_szp, upd_cf_of, clr_af;
 
-        bits_n = (sz_r == 2'd0) ? 6'd8 : (sz_r == 2'd1) ? 6'd16 : 6'd32;
-        wmask  = (sz_r == 2'd0) ? 32'h0000_00FF : (sz_r == 2'd1) ? 32'h0000_FFFF : 32'hFFFF_FFFF;
-        cf_in  = efl_r[EFL_BIT_CF];
-
-        case (sh_fine_r)
-            3'd0:    sh33 = sh_mid40_r[32:0];
-            3'd1:    sh33 = sh_mid40_r[33:1];
-            3'd2:    sh33 = sh_mid40_r[34:2];
-            3'd3:    sh33 = sh_mid40_r[35:3];
-            3'd4:    sh33 = sh_mid40_r[36:4];
-            3'd5:    sh33 = sh_mid40_r[37:5];
-            3'd6:    sh33 = sh_mid40_r[38:6];
-            default: sh33 = sh_mid40_r[39:7];
-        endcase
-
-        res            = sh_val_r;
-        cf             = cf_in;
+        res            = a_r;
+        cf             = sh_cf_r;
         of_f           = efl_r[EFL_BIT_OF];
+        new_msb        = (sz_r == 2'd0) ? res[7] : (sz_r == 2'd1) ? res[15] : res[31];
+        new_msb1       = (sz_r == 2'd0) ? res[6] : (sz_r == 2'd1) ? res[14] : res[30];
         sh_efl_comb    = efl_r;
         sh_efl_we_comb = 1'b0;
         upd_szp        = 1'b0;
         upd_cf_of      = 1'b0;
         clr_af         = 1'b0;
 
-        if (sh_cnt_r != 5'd0) begin
+        if (sh_orig_nz_r) begin
             if (sh_is_shxd_r) begin
-                if (!sh_shxd_right_r) begin
-                    res = (sz_r == 2'd2) ? sh33[31:0] : {16'd0, sh33[15:0]};
-                    cf  = (sz_r == 2'd2) ? sh33[32]   : sh33[16];
-                end else begin
-                    res = (sz_r == 2'd2) ? sh33[32:1] : {16'd0, sh33[16:1]};
-                    cf  = sh33[0];
-                end
-                if (sh_cnt_r == 5'd1) begin
-                    of_f = (sz_r == 2'd2) ? (sh_val_r[31] ^ res[31]) : (sh_val_r[15] ^ res[15]);
-                end
+                if (sh_orig1_r) of_f = sh_orig_msb_r ^ new_msb;
                 upd_szp = (fctl_r != FLG_NONE);
             end else begin
                 case (sh_sop_r)
                     3'd0: begin // ROL
-                        res = sh33[31:0] & wmask;
-                        cf  = res[0];
-                        if (sh_cnt_r == 5'd1) begin
-                            of_f = ((sz_r == 2'd0) ? res[7] : (sz_r == 2'd1) ? res[15] : res[31]) ^ cf;
-                        end
+                        if (sh_orig1_r) of_f = new_msb ^ cf;
                         upd_cf_of = (fctl_r == FLG_SHIFT);
                     end
                     3'd1: begin // ROR
-                        res = sh33[31:0] & wmask;
-                        cf  = (sz_r == 2'd0) ? res[7] : (sz_r == 2'd1) ? res[15] : res[31];
-                        if (sh_cnt_r == 5'd1) begin
-                            of_f = (sz_r == 2'd0) ? (res[7] ^ res[6]) :
-                                   (sz_r == 2'd1) ? (res[15] ^ res[14]) : (res[31] ^ res[30]);
-                        end
+                        if (sh_orig1_r) of_f = new_msb ^ new_msb1;
                         upd_cf_of = (fctl_r == FLG_SHIFT);
                     end
                     3'd2: begin // RCL
-                        if (sh_sc_rc_nz_r) begin
-                            if (sz_r == 2'd0)      begin {cf, res[7:0]}  = sh33[8:0];  res[31:8]  = 24'd0; end
-                            else if (sz_r == 2'd1) begin {cf, res[15:0]} = sh33[16:0]; res[31:16] = 16'd0; end
-                            else                   begin {cf, res}       = sh33[32:0]; end
-                        end
-                        if (sh_cnt_r == 5'd1) begin
-                            of_f = ((sz_r == 2'd0) ? res[7] : (sz_r == 2'd1) ? res[15] : res[31]) ^ cf;
-                        end
+                        if (sh_orig1_r) of_f = new_msb ^ cf;
                         upd_cf_of = (fctl_r == FLG_SHIFT);
                     end
                     3'd3: begin // RCR
-                        if (sh_cnt_r == 5'd1) of_f = sh_sbit_r ^ cf_in;
-                        if (sh_sc_rc_nz_r) begin
-                            if (sz_r == 2'd0)      begin {res[7:0],  cf} = sh33[8:0];  res[31:8]  = 24'd0; end
-                            else if (sz_r == 2'd1) begin {res[15:0], cf} = sh33[16:0]; res[31:16] = 16'd0; end
-                            else                   begin {res,       cf} = sh33[32:0]; end
-                        end
+                        if (sh_orig1_r) of_f = sh_orig_msb_r ^ efl_r[EFL_BIT_CF];
                         upd_cf_of = (fctl_r == FLG_SHIFT);
                     end
                     3'd4, 3'd6: begin // SHL / SAL
-                        if ({1'b0, sh_cnt_r} > bits_n) begin
-                            res = 32'd0;
-                            cf  = 1'b0;
-                        end else begin
-                            res = ({1'b0, sh_cnt_r} == bits_n) ? 32'd0 : (sh33[31:0] & wmask);
-                            cf  = (sz_r == 2'd0) ? sh33[8] : (sz_r == 2'd1) ? sh33[16] : sh33[32];
-                        end
-                        if (sh_cnt_r == 5'd1) begin
-                            of_f = ((sz_r == 2'd0) ? res[7] : (sz_r == 2'd1) ? res[15] : res[31]) ^ cf;
-                        end
+                        if (sh_orig1_r) of_f = new_msb ^ cf;
                         upd_szp = (fctl_r == FLG_SHIFT);
                         clr_af  = 1'b1;
                     end
                     default: begin // SHR (5) or SAR (7)
-                        res = sh33[32:1] & wmask;
-                        cf  = sh33[0];
-                        if (sh_cnt_r == 5'd1) begin
-                            of_f = (sh_sop_r == 3'd5) ? sh_sbit_r : 1'b0;
-                        end
+                        if (sh_orig1_r) of_f = (sh_sop_r == 3'd5) ? sh_orig_msb_r : 1'b0;
                         upd_szp = (fctl_r == FLG_SHIFT);
                         clr_af  = 1'b1;
                     end
@@ -290,7 +120,7 @@ module z486_eu2_sidecar (
         end
 
         zf = (res == 32'd0);
-        sf = (sz_r == 2'd0) ? res[7] : (sz_r == 2'd1) ? res[15] : res[31];
+        sf = new_msb;
         pf = odd_par8_n(res[7:0]);
         if (upd_szp) begin
             sh_efl_comb = (efl_r & (clr_af ? ~32'h0000_08D5 : ~32'h0000_08C5)) |
@@ -312,7 +142,6 @@ module z486_eu2_sidecar (
     wire        mul_start_pulse = start && (op == OP_MUL || op == OP_IMUL);
     wire [63:0] mul_prod;
     wire        mul_done;
-    wire        mul_active;
 
     dsp_mul u_dsp_mul (
         .clk          (clk),
@@ -324,21 +153,24 @@ module z486_eu2_sidecar (
         .multiplier   (src_b),
         .product      (mul_prod),
         .done         (mul_done),
-        .active       (mul_active)
+        .active       ()
     );
 
     // -------------------------------------------------------------------------
     // 1-Bit/Cycle Non-Restoring Divider (`OP_DIV` & `OP_IDIV`)
+    // Reuses mutually-exclusive `a_r/b_r/c_r` for `div_q/div_r/div_d` (-96 FFs)
+    // and `efl_r` for final `div_step_efl` (-32 FFs).
     // -------------------------------------------------------------------------
     logic [5:0]  div_rem_steps;
-    logic [31:0] div_q, div_r, div_d;
+    wire  [31:0] div_q = a_r;
+    wire  [31:0] div_r = b_r;
+    wire  [31:0] div_d = c_r;
     logic        div_r_nonneg;
     logic        div_signed;
     logic        div_neg_q, div_neg_r;
     logic        div_ovf_pre;
-    logic [31:0] div_efl_lat;
 
-    // Single non-restoring step (matches `z486 1.x/mul_div.sv` & `apply_386_div_flags`)
+    // Single non-restoring step (386/486 divider semantics)
     logic [31:0] div_q_next, div_r_next;
     logic        div_rn_next;
     logic [31:0] div_step_efl;
@@ -405,19 +237,52 @@ module z486_eu2_sidecar (
     end
 
     // -------------------------------------------------------------------------
-    // Main EU2 State Machine (registered outputs across S_SHIFT, S_MUL_W, S_DIV_END)
+    // Main EU2 State Machine (direct registered dsp_mul completion on S_MUL_W)
     // -------------------------------------------------------------------------
     logic        done_r, div_fault_r, t0_we_r, eflags_we_r;
     logic [31:0] res_out_r, t0_out_r, eflags_out_r;
 
+    logic        mul_fire_c, mul_t0_we_c, mul_efl_we_c;
+    logic [31:0] mul_res_c, mul_t0_c, mul_efl_c;
+    always_comb begin
+        logic        ov;
+        logic [31:0] lo_v, hi_v;
+        mul_fire_c   = (state == S_MUL_W) && mul_done;
+        mul_t0_we_c  = 1'b0;
+        mul_t0_c     = 32'd0;
+        if (sz_r == 2'd0) begin
+            lo_v = {16'd0, mul_prod[39:24]};
+            hi_v = 32'd0;
+            ov   = (op_r == OP_IMUL) ? (mul_prod[39:32] != {8{mul_prod[31]}})
+                                     : (mul_prod[39:32] != 8'd0);
+        end else if (sz_r == 2'd1) begin
+            lo_v        = {16'd0, mul_prod[31:16]};
+            hi_v        = {16'd0, mul_prod[47:32]};
+            ov          = (op_r == OP_IMUL) ? (mul_prod[47:32] != {16{mul_prod[31]}})
+                                            : (mul_prod[47:32] != 16'd0);
+            mul_t0_we_c = !two_op_imul_r;
+            mul_t0_c    = hi_v;
+        end else begin
+            lo_v        = mul_prod[31:0];
+            hi_v        = mul_prod[63:32];
+            ov          = (op_r == OP_IMUL) ? (mul_prod[63:32] != {32{mul_prod[31]}})
+                                            : (mul_prod[63:32] != 32'd0);
+            mul_t0_we_c = !two_op_imul_r;
+            mul_t0_c    = hi_v;
+        end
+        mul_res_c    = lo_v;
+        mul_efl_we_c = (fctl_r != FLG_NONE);
+        mul_efl_c    = (efl_r & ~32'h0000_0801) | (ov ? 32'h0000_0801 : 32'd0);
+    end
+
     assign busy       = (state != S_IDLE);
-    assign done       = done_r;
+    assign done       = done_r || mul_fire_c;
     assign div_fault  = div_fault_r;
-    assign res_out    = res_out_r;
-    assign t0_we      = t0_we_r;
-    assign t0_out     = t0_out_r;
-    assign eflags_we  = eflags_we_r;
-    assign eflags_out = eflags_out_r;
+    assign res_out    = mul_fire_c ? mul_res_c    : res_out_r;
+    assign t0_we      = mul_fire_c ? mul_t0_we_c  : t0_we_r;
+    assign t0_out     = mul_fire_c ? mul_t0_c     : t0_out_r;
+    assign eflags_we  = mul_fire_c ? mul_efl_we_c : eflags_we_r;
+    assign eflags_out = mul_fire_c ? mul_efl_c    : eflags_out_r;
 
     always_ff @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
@@ -431,7 +296,6 @@ module z486_eu2_sidecar (
             eflags_out_r  <= 32'd2;
             op_r          <= 6'd0;
             sz_r          <= 2'd0;
-            mreg_r        <= 3'd0;
             fctl_r          <= 3'd0;
             two_op_imul_r   <= 1'b0;
             sh_sop_r        <= 3'd0;
@@ -441,22 +305,17 @@ module z486_eu2_sidecar (
             b_r           <= 32'd0;
             c_r           <= 32'd0;
             efl_r         <= 32'd2;
-            sh_mid40_r    <= 40'd0;
-            sh_fine_r     <= 3'd0;
             sh_cnt_r      <= 5'd0;
-            sh_sc_rc_nz_r <= 1'b0;
-            sh_val_r      <= 32'd0;
-            sh_sbit_r     <= 1'b0;
+            sh_orig1_r    <= 1'b0;
+            sh_orig_nz_r  <= 1'b0;
+            sh_cf_r       <= 1'b0;
+            sh_orig_msb_r <= 1'b0;
             div_rem_steps <= 6'd0;
-            div_q         <= 32'd0;
-            div_r         <= 32'd0;
-            div_d         <= 32'd0;
             div_r_nonneg  <= 1'b1;
             div_signed    <= 1'b0;
             div_neg_q     <= 1'b0;
             div_neg_r     <= 1'b0;
             div_ovf_pre   <= 1'b0;
-            div_efl_lat   <= 32'd2;
         end else begin
             done_r      <= 1'b0;
             div_fault_r <= 1'b0;
@@ -468,7 +327,6 @@ module z486_eu2_sidecar (
                     if (start) begin
                         op_r          <= op;
                         sz_r          <= sz_enc;
-                        mreg_r          <= mar_reg;
                         fctl_r          <= flag_ctl;
                         two_op_imul_r   <= (imm15 == 15'd1);
                         sh_is_shxd_r    <= (op == OP_SHLD || op == OP_SHRD);
@@ -528,9 +386,9 @@ module z486_eu2_sidecar (
                         u_hi  = u_dvd[63:32];
                     end
 
-                    div_q        <= u_lo;
-                    div_r        <= u_hi;
-                    div_d        <= u_dvs;
+                    a_r          <= u_lo;
+                    b_r          <= u_hi;
+                    c_r          <= u_dvs;
                     div_ovf_pre  <= (u_dvs == 32'd0) || (div_signed ? (u_hi > u_dvs) : (u_hi >= u_dvs));
                     div_neg_q    <= neg_dvd ^ neg_dvs;
                     div_neg_r    <= neg_dvd;
@@ -546,13 +404,82 @@ module z486_eu2_sidecar (
                 end
 
                 S_SHIFT_A: begin
-                    sh_mid40_r    <= sh_mid40_c;
-                    sh_fine_r     <= sh_fine_c;
-                    sh_cnt_r      <= sh_cnt_c;
-                    sh_sc_rc_nz_r <= sh_sc_rc_nz_c;
-                    sh_val_r      <= sh_val_c;
-                    sh_sbit_r     <= sh_sbit_c;
-                    state         <= S_SHIFT_B;
+                    logic [31:0] wmask;
+                    logic [4:0]  cnt;
+                    wmask = (sz_r == 2'd0) ? 32'h0000_00FF : (sz_r == 2'd1) ? 32'h0000_FFFF : 32'hFFFF_FFFF;
+                    cnt   = sh_is_shxd_r ? c_r[4:0] : b_r[4:0];
+                    a_r           <= a_r & wmask;
+                    b_r           <= b_r & wmask;
+                    sh_cnt_r      <= cnt;
+                    sh_orig1_r    <= (cnt == 5'd1);
+                    sh_orig_nz_r  <= (cnt != 5'd0);
+                    sh_cf_r       <= efl_r[EFL_BIT_CF];
+                    sh_orig_msb_r <= (sz_r == 2'd0) ? a_r[7] : (sz_r == 2'd1) ? a_r[15] : a_r[31];
+                    state         <= (cnt == 5'd0) ? S_SHIFT_B : S_SHIFT_RUN;
+                end
+
+                S_SHIFT_RUN: begin
+                    logic [31:0] wmask, a_next, b_next;
+                    logic        msb_a, lsb_a, in_bit, cf_next;
+                    wmask  = (sz_r == 2'd0) ? 32'h0000_00FF : (sz_r == 2'd1) ? 32'h0000_FFFF : 32'hFFFF_FFFF;
+                    msb_a  = (sz_r == 2'd0) ? a_r[7] : (sz_r == 2'd1) ? a_r[15] : a_r[31];
+                    lsb_a  = a_r[0];
+                    b_next = b_r;
+                    if (sh_is_shxd_r) begin
+                        if (!sh_shxd_right_r) begin
+                            in_bit  = (sz_r == 2'd1) ? b_r[15] : b_r[31];
+                            a_next  = {a_r[30:0], in_bit} & wmask;
+                            cf_next = msb_a;
+                            b_next  = (sz_r == 2'd1) ? {16'd0, b_r[14:0], b_r[15]} : {b_r[30:0], 1'b0};
+                        end else begin
+                            in_bit  = b_r[0];
+                            a_next  = (sz_r == 2'd1) ? {16'd0, in_bit, a_r[15:1]} : {in_bit, a_r[31:1]};
+                            cf_next = lsb_a;
+                            b_next  = (sz_r == 2'd1) ? {16'd0, b_r[0], b_r[15:1]} : {1'b0, b_r[31:1]};
+                        end
+                    end else begin
+                        case (sh_sop_r)
+                            3'd0: begin // ROL
+                                a_next  = {a_r[30:0], msb_a} & wmask;
+                                cf_next = msb_a;
+                            end
+                            3'd1: begin // ROR
+                                a_next  = (sz_r == 2'd0) ? {24'd0, lsb_a, a_r[7:1]} :
+                                          (sz_r == 2'd1) ? {16'd0, lsb_a, a_r[15:1]} : {lsb_a, a_r[31:1]};
+                                cf_next = lsb_a;
+                            end
+                            3'd2: begin // RCL
+                                a_next  = {a_r[30:0], sh_cf_r} & wmask;
+                                cf_next = msb_a;
+                            end
+                            3'd3: begin // RCR
+                                a_next  = (sz_r == 2'd0) ? {24'd0, sh_cf_r, a_r[7:1]} :
+                                          (sz_r == 2'd1) ? {16'd0, sh_cf_r, a_r[15:1]} : {sh_cf_r, a_r[31:1]};
+                                cf_next = lsb_a;
+                            end
+                            3'd4, 3'd6: begin // SHL / SAL
+                                a_next  = {a_r[30:0], 1'b0} & wmask;
+                                cf_next = msb_a;
+                            end
+                            3'd5: begin // SHR
+                                a_next  = {1'b0, a_r[31:1]};
+                                cf_next = lsb_a;
+                            end
+                            default: begin // SAR
+                                a_next  = (sz_r == 2'd0) ? {24'd0, msb_a, a_r[7:1]} :
+                                          (sz_r == 2'd1) ? {16'd0, msb_a, a_r[15:1]} : {msb_a, a_r[31:1]};
+                                cf_next = lsb_a;
+                            end
+                        endcase
+                    end
+                    a_r     <= a_next;
+                    b_r     <= b_next;
+                    sh_cf_r <= cf_next;
+                    if (sh_cnt_r == 5'd1) begin
+                        state <= S_SHIFT_B;
+                    end else begin
+                        sh_cnt_r <= sh_cnt_r - 5'd1;
+                    end
                 end
 
                 S_SHIFT_B: begin
@@ -565,46 +492,17 @@ module z486_eu2_sidecar (
 
                 S_MUL_W: begin
                     if (mul_done) begin
-                        logic        ov;
-                        logic [31:0] lo_v, hi_v;
-                        if (sz_r == 2'd0) begin
-                            lo_v = {16'd0, mul_prod[39:24]};
-                            hi_v = 32'd0;
-                            ov   = (op_r == OP_IMUL) ? (mul_prod[39:32] != {8{mul_prod[31]}})
-                                                     : (mul_prod[39:32] != 8'd0);
-                            t0_we_r <= 1'b0;
-                        end else if (sz_r == 2'd1) begin
-                            lo_v    = {16'd0, mul_prod[31:16]};
-                            hi_v    = {16'd0, mul_prod[47:32]};
-                            ov      = (op_r == OP_IMUL) ? (mul_prod[47:32] != {16{mul_prod[31]}})
-                                                        : (mul_prod[47:32] != 16'd0);
-                            t0_we_r  <= !two_op_imul_r;
-                            t0_out_r <= hi_v;
-                        end else begin
-                            lo_v    = mul_prod[31:0];
-                            hi_v    = mul_prod[63:32];
-                            ov      = (op_r == OP_IMUL) ? (mul_prod[63:32] != {32{mul_prod[31]}})
-                                                        : (mul_prod[63:32] != 32'd0);
-                            t0_we_r  <= !two_op_imul_r;
-                            t0_out_r <= hi_v;
-                        end
-                        res_out_r <= lo_v;
-                        if (fctl_r != FLG_NONE) begin
-                            eflags_we_r  <= 1'b1;
-                            eflags_out_r <= (efl_r & ~32'h0000_0801) | (ov ? 32'h0000_0801 : 32'd0);
-                        end
-                        done_r <= 1'b1;
-                        state  <= S_IDLE;
+                        state <= S_IDLE;
                     end
                 end
 
                 S_DIV_RUN: begin
-                    div_q        <= div_q_next;
-                    div_r        <= div_r_next;
+                    a_r          <= div_q_next;
+                    b_r          <= div_r_next;
                     div_r_nonneg <= div_rn_next;
                     if (div_rem_steps == 6'd1) begin
-                        div_efl_lat <= div_step_efl;
-                        state       <= S_DIV_END;
+                        if (!div_signed) efl_r <= div_step_efl;
+                        state <= S_DIV_END;
                     end else begin
                         div_rem_steps <= div_rem_steps - 6'd1;
                     end
@@ -626,7 +524,7 @@ module z486_eu2_sidecar (
                             div_fault_r <= 1'b1;
                         end else begin
                             eflags_we_r  <= 1'b1;
-                            eflags_out_r <= div_efl_lat;
+                            eflags_out_r <= efl_r;
                             if (sz_r == 2'd0) begin
                                 res_out_r <= {16'd0, ur[7:0], uq[7:0]};
                             end else begin

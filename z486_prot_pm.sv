@@ -1,6 +1,6 @@
 //
 // z486 0-Delay-Slot Protected Mode, V86, Descriptor, Gate, 286/386 TSS & Vector Delivery Engine
-// Protected-mode transition engine with Table 9-5 fault escalation.
+// Implements IA-32 protected mode checks and Table 9-5 fault escalation.
 //
 `include "z486_platform.svh"
 `include "z486_types.svh"
@@ -14,10 +14,6 @@ module z486_prot_pm (
     input  logic              pe,
     input  logic              vm,
     input  logic [1:0]        cpl_in,
-    input  logic [31:0]       cr0_in,
-    input  logic [31:0]       cr3_in,
-    input  logic [31:0]       dr6_in,
-    input  logic [31:0]       dr7_in,
     input  logic [31:0]       eflags_in,
     input  logic [31:0]       eip_in,
     input  logic [31:0]       macro_eip_in,
@@ -465,7 +461,9 @@ module z486_prot_pm (
     wire  [31:0] pm_gpr_mux    = gpr_in[pm_gidx_c];
     wire  [15:0] pm_sel_mux    = segs_in[pm_sidx_c].sel;
     wire         tsw_old32_w   = segs_in[ZSEG_TR].flags[15];
-    wire  [31:0] tsw_old_efl_w = (tsw_reason == 2'd3) ? (eflags_in & ~(32'd1 << EFL_BIT_NT)) : eflags_in;
+    wire  [31:0] tsw_old_efl_w = (tsw_reason == 2'd3) ? (eflags_in & ~(32'd1 << EFL_BIT_NT)) :
+                                 (tsw_reason == 2'd2 && v_kind == 2'd1 && v_vec != 8'd1) ? (eflags_in | (32'd1 << EFL_BIT_RF)) :
+                                 eflags_in;
     wire  [31:0] tsw_sv_eip_w  = (tsw_reason == 2'd2) ? v_saved_eip : next_eip_r;
 
     // Combinational forwarding of 1-cycle registered writebacks so back-to-back FSM states
@@ -498,12 +496,8 @@ module z486_prot_pm (
     always_comb begin
         case (pstate)
             PS_SUB_PUSH_SEQ: lim_seg_mux = cur_pseq_ss;
-            PS_SUB_TSS_START,
-            PS_IOPM_LOOP:    lim_seg_mux = segs_in[ZSEG_TR];
             PS_TSW_FIN_CHK:  lim_seg_mux = segs_in[ZSEG_CS];
-            PS_UOP_START:    lim_seg_mux = (uop_op_r == OP_SYS_OP && uop_sub_r == SYS_IO_PERM_CHK)
-                                         ? segs_in[ZSEG_TR] : segs_in[ZSEG_LDTR];
-            default:         lim_seg_mux = segs_in[ZSEG_LDTR];
+            default:         lim_seg_mux = segs_in[ZSEG_TR];
         endcase
     end
     wire [31:0] shared_seg_lim = z486_seg_byte_limit(lim_seg_mux);
@@ -521,11 +515,10 @@ module z486_prot_pm (
     wire        cd_lim_viol_osz_c  = ((osz32_r ? cg_off_r : {16'd0, cg_off_r[15:0]}) > cd_save_lim_c);
     wire        cd_lim_viol_tss_c  = ((cd_save_r.tp[3] ? 32'h0000_0066 : 32'h0000_002A) > cd_save_lim_c);
 
-    // Single shared GDT / LDT descriptor bounds & linear address unit (decoupled from pstate -> lim_seg_mux!)
+    // Single shared GDT / LDT descriptor bounds (address computed on shared pm_addr_sum!)
     wire [15:0] lk_sel  = (pstate == PS_UOP_START) ? ua_r[15:0] : sub_sel;
     wire [31:0] lk_base = lk_sel[2] ? segs_in[ZSEG_LDTR].base : gdtr_base_in;
     wire [31:0] lk_lim  = lk_sel[2] ? ldtr_byte_lim : {16'd0, gdtr_limit_in};
-    wire [31:0] lk_dlin = lk_base + {16'd0, lk_sel[15:3], 3'b000};
     wire        lk_ok   = !(lk_sel[2] && (((segs_in[ZSEG_LDTR].sel & 16'hFFFC) == 16'd0) || !segs_in[ZSEG_LDTR].flags[8])) &&
                           ({16'd0, lk_sel[15:3], 3'b111} <= lk_lim);
 
@@ -622,14 +615,16 @@ module z486_prot_pm (
                 end else if (uop_op_r == OP_SYS_OP) begin
                     pm_addr_a = segs_in[ZSEG_TR].base;
                     pm_addr_b = 32'h0000_0066;
-                end else if (uop_op_r == OP_PROT_QUERY) begin
-                    pm_addr_a = lk_dlin;
+                end else if ((uop_op_r == OP_PROT_QUERY) ||
+                             ((uop_op_r == OP_DESC_OP) && (uop_sub_r != DESC_COMMIT_CS))) begin
+                    pm_addr_a = lk_base;
+                    pm_addr_b = {16'd0, lk_sel[15:3], 3'b000};
                 end else begin
                     pm_addr_b      = {16'd0, t5_in[15:0]};
                     pm_is_ss_off_c = 1'b1;
                 end
             end
-            PS_SUB_DESC_START:   pm_addr_a = lk_dlin;
+            PS_SUB_DESC_START:   begin pm_addr_a = lk_base;               pm_addr_b = {16'd0, lk_sel[15:3], 3'b000}; end
             PS_SUB_DESC_HI_REQ:  begin pm_addr_a = cur_dlin;              pm_addr_b = 32'd4; end
             PS_SUB_ACC_START:    begin pm_addr_a = mark_dlin_r;           pm_addr_b = 32'd5; end
             PS_SUB_PUSH_SEQ:     begin pm_addr_a = cur_pseq_ss.base;      pm_addr_b = pseq_off_c; end
@@ -643,7 +638,8 @@ module z486_prot_pm (
                 pm_is_ss_off_c = 1'b1;
             end
             PS_CCS_RETF_OUT_FIN2: begin
-                pm_addr_a   = osz32_r ? out_esp_r : {gpr_in[4][31:16], out_esp_r[15:0]};
+                pm_addr_a   = cur_desc.db ? (osz32_r ? out_esp_r : {16'd0, out_esp_r[15:0]})
+                                          : {gpr_in[4][31:16], out_esp_r[15:0]};
                 pm_addr_b   = (uop_sub_r == FCTL_IRET_COMMIT) ? 32'd0 : {16'd0, t5_in[15:0]};
                 pm_ss_s32_c = cur_desc.db;
             end
@@ -759,7 +755,10 @@ module z486_prot_pm (
             mark_acc_r  <= dacc;
             mark_mask_r <= or_mask;
             sub_ret     <= ret_st;
-            pstate      <= PS_SUB_ACC_START;
+            if ((dacc & or_mask) == or_mask)
+                pstate  <= ret_st;
+            else
+                pstate  <= PS_SUB_ACC_START;
         end
     endtask
 
@@ -1035,7 +1034,7 @@ module z486_prot_pm (
                                 done         <= 1'b1;
                                 pstate       <= PS_IDLE;
                             end else begin
-                                cur_dlin <= lk_dlin;
+                                cur_dlin <= pm_addr_sum;
                                 sub_ret  <= PS_QRY_EVAL;
                                 issue_pm_mem(AUTH_RD, 1'b1, 1'b1, 3'd0, 4'd4);
                                 pstate   <= PS_SUB_DESC_LO_W;
@@ -1057,7 +1056,7 @@ module z486_prot_pm (
                                 end else if (!lk_ok) begin
                                     latch_fault(8'd13, 1'b1, sel & 16'hFFFC);
                                 end else begin
-                                    wb_tmpa_we <= 1'b1; wb_tmpa <= lk_dlin;
+                                    wb_tmpa_we <= 1'b1; wb_tmpa <= pm_addr_sum;
                                     wb_t4_we <= 1'b1; wb_t4 <= 32'd0;
                                     done   <= 1'b1;
                                     pstate <= PS_IDLE;
@@ -1067,7 +1066,7 @@ module z486_prot_pm (
                                 if ((sel & 16'hFFFC) == 16'd0) latch_fault(8'd13, 1'b1, 16'd0);
                                 else if (sel[1:0] != cpl_in || !lk_ok) latch_fault(8'd13, 1'b1, sel & 16'hFFFC);
                                 else begin
-                                    wb_tmpa_we <= 1'b1; wb_tmpa <= lk_dlin;
+                                    wb_tmpa_we <= 1'b1; wb_tmpa <= pm_addr_sum;
                                     wb_t4_we <= 1'b1; wb_t4 <= 32'd1;
                                     done   <= 1'b1;
                                     pstate <= PS_IDLE;
@@ -1081,7 +1080,7 @@ module z486_prot_pm (
                                 end else if (sel[2] || !lk_ok) begin
                                     latch_fault(8'd13, 1'b1, sel & 16'hFFFC);
                                 end else begin
-                                    wb_tmpa_we <= 1'b1; wb_tmpa <= lk_dlin;
+                                    wb_tmpa_we <= 1'b1; wb_tmpa <= pm_addr_sum;
                                     wb_t4_we <= 1'b1; wb_t4 <= 32'd2;
                                     done   <= 1'b1;
                                     pstate <= PS_IDLE;
@@ -1091,7 +1090,7 @@ module z486_prot_pm (
                                 if (((sel & 16'hFFFC) == 16'd0) || sel[2] || !lk_ok) begin
                                     latch_fault(8'd13, 1'b1, sel & 16'hFFFC);
                                 end else begin
-                                    wb_tmpa_we <= 1'b1; wb_tmpa <= lk_dlin;
+                                    wb_tmpa_we <= 1'b1; wb_tmpa <= pm_addr_sum;
                                     wb_t4_we <= 1'b1; wb_t4 <= 32'd3;
                                     done   <= 1'b1;
                                     pstate <= PS_IDLE;
@@ -1140,7 +1139,7 @@ module z486_prot_pm (
                                 else if (((uop_sub_r == DESC_CHK_CS_RET) && (sel[1:0] < cpl_in)) || !lk_ok)
                                     latch_fault(8'd13, 1'b1, sel & 16'hFFFC);
                                 else begin
-                                    wb_tmpa_we <= 1'b1; wb_tmpa <= lk_dlin;
+                                    wb_tmpa_we <= 1'b1; wb_tmpa <= pm_addr_sum;
                                     wb_t4_we <= 1'b1;
                                     wb_t4    <= (uop_sub_r == DESC_CHK_CS_JMP) ? 32'd0 :
                                                 (uop_sub_r == DESC_CHK_CS_CALL) ? 32'd1 : 32'd2;
@@ -1152,7 +1151,6 @@ module z486_prot_pm (
                                 pdesc_t      d;
                                 logic [15:0] err;
                                 logic [1:0]  rpl;
-                                logic [31:0] teip;
                                 d            = parsed_in_c;
                                 cd_save_r    <= d;
                                 cg_sel_r     <= sel;
@@ -1161,7 +1159,6 @@ module z486_prot_pm (
                                 chi_acc_r    <= desc_hi_in[15:8];
                                 err          = sel & 16'hFFFC;
                                 rpl          = sel[1:0];
-                                teip         = osz32_r ? ub_r : {16'd0, ub_r[15:0]};
 
                                 if (t4_in[1:0] == 2'd2) begin
                                     // RETF (same-privilege vs outer-privilege)
@@ -1249,7 +1246,7 @@ module z486_prot_pm (
                             latch_fault(sub_lim_vec, 1'b1, (sub_sel & 16'hFFFC) | {15'd0, sub_ext});
                         end
                     end else begin
-                        cur_dlin <= lk_dlin;
+                        cur_dlin <= pm_addr_sum;
                         issue_pm_mem(AUTH_RD, 1'b1, 1'b1, 3'd0, 4'd4);
                         pstate   <= PS_SUB_DESC_LO_W;
                     end
@@ -1415,7 +1412,7 @@ module z486_prot_pm (
                     end else if (!cur_desc.p) begin
                         latch_fault(8'd12, 1'b1, serr);
                     end else begin
-                        tss_out_esp <= tss_raw_sp;
+                        tss_out_esp <= cur_desc.db ? tss_raw_sp : {gpr_in[4][31:16], tss_raw_sp[15:0]};
                         call_mark_acc(cur_dlin, cur_dhi_mid_r[7:0], 8'h01, PS_SUB_TSS_SS_DONE);
                     end
                 end
@@ -1501,45 +1498,31 @@ module z486_prot_pm (
                     is_cf    = cur_desc.s && is_c && cur_desc.tp[2];
 
                     if (uop_sub_r == QRY_VERR || uop_sub_r == QRY_VERW) begin
-                        ok_f = 1'b0;
-                        if (cur_desc.s) begin
-                            if (uop_sub_r == QRY_VERR) ok_f = (!is_c || cur_desc.tp[1]) && (is_cf || (cur_desc.dpl >= eff_priv));
-                            else                       ok_f = (!is_c && cur_desc.tp[1] && (cur_desc.dpl >= eff_priv));
-                        end
-                        wb_eflags_we <= 1'b1;
-                        wb_eflags    <= ok_f ? (eflags_in | (32'd1 << EFL_BIT_ZF))
-                                             : (eflags_in & ~(32'd1 << EFL_BIT_ZF));
-                        done   <= 1'b1;
-                        pstate <= PS_IDLE;
+                        ok_f = cur_desc.s && ((uop_sub_r == QRY_VERR)
+                             ? ((!is_c || cur_desc.tp[1]) && (is_cf || (cur_desc.dpl >= eff_priv)))
+                             : (!is_c && cur_desc.tp[1] && (cur_desc.dpl >= eff_priv)));
                     end else if (uop_sub_r == QRY_LAR) begin
                         ok_f = (cur_desc.s || (cur_desc.tp >= 4'd1 && cur_desc.tp <= 4'd5) ||
                                 cur_desc.tp == 4'd9 || cur_desc.tp == 4'd11 || cur_desc.tp == 4'd12) &&
                                (is_cf || (cur_desc.dpl >= eff_priv));
-                        wb_eflags_we <= 1'b1;
-                        if (!ok_f) begin
-                            wb_eflags <= eflags_in & ~(32'd1 << EFL_BIT_ZF);
-                        end else begin
-                            wb_eflags       <= eflags_in | (32'd1 << EFL_BIT_ZF);
+                        if (ok_f) begin
                             suppress_wb_out <= 1'b0;
                             res_out         <= osz32_r ? {8'd0, cur_dhi_mid_r, 8'd0} : {16'd0, cur_dhi_mid_r[7:0], 8'd0};
                         end
-                        done   <= 1'b1;
-                        pstate <= PS_IDLE;
                     end else begin // QRY_LSL
                         ok_f = (cur_desc.s || (cur_desc.tp >= 4'd1 && cur_desc.tp <= 4'd3) ||
                                 cur_desc.tp == 4'd9 || cur_desc.tp == 4'd11) &&
                                (is_cf || (cur_desc.dpl >= eff_priv));
-                        wb_eflags_we <= 1'b1;
-                        if (!ok_f) begin
-                            wb_eflags <= eflags_in & ~(32'd1 << EFL_BIT_ZF);
-                        end else begin
-                            wb_eflags       <= eflags_in | (32'd1 << EFL_BIT_ZF);
+                        if (ok_f) begin
                             suppress_wb_out <= 1'b0;
                             res_out         <= osz32_r ? cur_desc_lim_c : {16'd0, cur_desc_lim_c[15:0]};
                         end
-                        done   <= 1'b1;
-                        pstate <= PS_IDLE;
                     end
+                    wb_eflags_we <= 1'b1;
+                    wb_eflags    <= ok_f ? (eflags_in | (32'd1 << EFL_BIT_ZF))
+                                         : (eflags_in & ~(32'd1 << EFL_BIT_ZF));
+                    done         <= 1'b1;
+                    pstate       <= PS_IDLE;
                 end
 
                 // =============================================================
@@ -1908,13 +1891,12 @@ module z486_prot_pm (
                     logic [15:0] csel, cerr;
                     logic [1:0]  rpl, cur_iopl;
                     logic        conf;
-                    logic [31:0] teip, allow, wscope;
+                    logic [31:0] allow, wscope;
 
                     csel = cg_sel_r;
                     cerr = csel & 16'hFFFC;
                     rpl  = csel[1:0];
                     conf = cur_desc.tp[2];
-                    teip = osz32_r ? cg_off_r : {16'd0, cg_off_r[15:0]};
                     cd_save_r    <= cur_desc;
                     cdlin_save_r <= cur_dlin;
                     chi_acc_r    <= cur_dhi_mid_r[7:0];

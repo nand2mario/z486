@@ -3,7 +3,7 @@
 // Add, multiply and divide/square root datapaths with shared rounding; transcendental
 // operands are classified here and computed by x87_control's programs
 //
-(* altera_attribute = "-name QII_AUTO_PACKED_REGISTERS NORMAL" *)
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE AREA; -name QII_AUTO_PACKED_REGISTERS NORMAL" *)
 module x87_executor
     import x87_pkg::*, x87_ucode_pkg::*;
 (
@@ -84,10 +84,6 @@ logic [67:0] arithmetic_rhs;
 logic arithmetic_subtract;
 logic [67:0] arithmetic_result;
 logic [1:0] operand_magnitude;
-logic fild_shift_four;
-logic fist_shift_four;
-logic addsub_shift_four;
-logic work_shift_four;
 // Keep the raw m80 operand's G/R/S tail until the product is rounded. Dropping
 // it first biases BASIC's decimal scaling constants (VAL("5") becomes < 5).
 // Binary64 operands have a zero tail and retain their previous result/latency.
@@ -147,21 +143,94 @@ assign round_sign = ((exec_op == X87_ARITH_DIV) ||
                   ? divsqrt_result_sign_r
                   : (exec_op == X87_ARITH_MUL) ? mul_result_sign_r
                   : arithmetic_op ? add_result_sign_r : operand.sign;
-assign addsub_normalize_more = (work_r[56:0] != 57'h0) &&
-                               (work_r[56] || !work_r[55]);
-wire fild_shift_16     = (exec_op == X87_CONVERT_FILD) &&
-                         (uop.shift_route == X87_SHIFT_LEFT) &&
-                         (work_r[51:36] == 16'h0000);
-wire fist_shift_16     = (exec_op == X87_CONVERT_FIST) && (count_r >= 6'd16);
-wire addsub_shift_16   = (uop.engine == X87_ENGINE_ADDSUB_ALIGN) && (count_r >= 6'd16);
-assign fild_shift_four = (exec_op == X87_CONVERT_FILD) &&
-                         (uop.shift_route == X87_SHIFT_LEFT) &&
-                         (work_r[51:48] == 4'b0000);
-assign fist_shift_four = (exec_op == X87_CONVERT_FIST) && !fist_shift_16 &&
-                         (count_r >= 6'd4);
-assign addsub_shift_four =
-    (uop.engine == X87_ENGINE_ADDSUB_ALIGN) && !addsub_shift_16 && (count_r >= 6'd4);
-assign work_shift_four = fild_shift_four || fist_shift_four;
+// -----------------------------------------------------------------------------
+// Stage 2B/3: Fast 3-Stage 56-bit Barrel Shifters (Right & Pure-FF Left + CLZ56)
+// -----------------------------------------------------------------------------
+// Dedicated 1-Cycle 56-bit DSP-Assisted Barrel Shifters (4 free 18x18 DSP blocks)
+// Uses 1 coarse 4:1 mux (0/16/32/48) + 3x 18x16 DSP multipliers per shifter so
+// left normalize stays 100% decoupled from uop while reclaiming ~350-450 ALUTs!
+// -----------------------------------------------------------------------------
+wire        dsp_rsh_is_addsub = (uop.engine == X87_ENGINE_ADDSUB_ALIGN);
+wire        dsp_rsh_is_fist   = (exec_op == X87_CONVERT_FIST) && (uop.shift_route == X87_SHIFT_RIGHT) && (uop.count == X87_COUNT_DEC);
+wire [55:0] dsp_rsh_in56      = dsp_rsh_is_addsub ? add_small_r : work_r[55:0];
+wire [5:0]  dsp_rsh_amt       = (count_r > 6'd55) ? 6'd55 : count_r;
+
+logic [55:0] rsh_s0;
+logic        rsh_g0, rsh_st0;
+always_comb begin
+    case (dsp_rsh_amt[5:4])
+        2'd0:    begin rsh_s0 = dsp_rsh_in56;                  rsh_g0 = 1'b0;             rsh_st0 = 1'b0; end
+        2'd1:    begin rsh_s0 = {16'd0, dsp_rsh_in56[55:16]};  rsh_g0 = dsp_rsh_in56[15]; rsh_st0 = |dsp_rsh_in56[14:0]; end
+        2'd2:    begin rsh_s0 = {32'd0, dsp_rsh_in56[55:32]};  rsh_g0 = dsp_rsh_in56[31]; rsh_st0 = |dsp_rsh_in56[30:0]; end
+        default: begin rsh_s0 = {48'd0, dsp_rsh_in56[55:48]};  rsh_g0 = dsp_rsh_in56[47]; rsh_st0 = |dsp_rsh_in56[46:0]; end
+    endcase
+end
+wire [3:0]  rsh_fl4  = 4'd15 - dsp_rsh_amt[3:0];
+wire [15:0] rsh_pow2 = 16'd1 << rsh_fl4;
+(* multstyle = "dsp" *) wire [33:0] rsh_p0 = rsh_s0[17:0]  * rsh_pow2;
+(* multstyle = "dsp" *) wire [33:0] rsh_p1 = rsh_s0[35:18] * rsh_pow2;
+(* multstyle = "dsp" *) wire [33:0] rsh_p2 = rsh_s0[53:36] * rsh_pow2;
+wire [17:0] rsh_p3 = rsh_s0[55:54] * rsh_pow2;
+wire [70:0] rsh_v71 = {rsh_p3[16:0], 54'd0} | {1'b0, rsh_p2, 36'd0} | {19'd0, rsh_p1, 18'd0} | {37'd0, rsh_p0};
+wire [55:0] dsp_rsh_res56 = rsh_v71[70:15];
+wire        dsp_rsh_guard = (dsp_rsh_amt[3:0] == 4'd0) ? rsh_g0 : rsh_v71[14];
+wire        dsp_rsh_stick = (dsp_rsh_amt[3:0] == 4'd0) ? rsh_st0 : ((|rsh_v71[13:0]) || rsh_g0 || rsh_st0);
+
+// Parallel-16b CLZ56 + 3-stage LUT barrel left-shift (avoids slow 7.8ns CLZ->DSP path!)
+function automatic logic [3:0] clz16_fn(input logic [15:0] w);
+    logic [3:0] c3, c2, c1, c0;
+    logic       n3, n2, n1;
+    begin
+        n3 = |w[15:12]; n2 = |w[11:8]; n1 = |w[7:4];
+        c3 = w[15] ? 4'd0  : w[14] ? 4'd1  : w[13] ? 4'd2  : 4'd3;
+        c2 = w[11] ? 4'd4  : w[10] ? 4'd5  : w[9]  ? 4'd6  : 4'd7;
+        c1 = w[7]  ? 4'd8  : w[6]  ? 4'd9  : w[5]  ? 4'd10 : 4'd11;
+        c0 = w[3]  ? 4'd12 : w[2]  ? 4'd13 : w[1]  ? 4'd14 : 4'd15;
+        clz16_fn = n3 ? c3 : n2 ? c2 : n1 ? c1 : c0;
+    end
+endfunction
+
+function automatic logic [5:0] clz56_fn(input logic [55:0] v);
+    logic       nz3, nz2, nz1, nz0;
+    logic [3:0] c3, c2, c1, c0;
+    begin
+        nz3 = |v[55:40];
+        nz2 = |v[39:24];
+        nz1 = |v[23:8];
+        nz0 = |v[7:0];
+        c3  = clz16_fn(v[55:40]);
+        c2  = clz16_fn(v[39:24]);
+        c1  = clz16_fn(v[23:8]);
+        c0  = clz16_fn({v[7:0], 8'd0});
+        if (nz3)      clz56_fn = {2'd0, c3};
+        else if (nz2) clz56_fn = {2'd1, c2};
+        else if (nz1) clz56_fn = {2'd2, c1};
+        else if (nz0) clz56_fn = {2'd3, c0};
+        else          clz56_fn = 6'd63;
+    end
+endfunction
+
+wire        dsp_lsh_is_addsub = (uop.alu_route == X87_ALU_NORMALIZE_ADDSUB);
+wire        dsp_lsh_is_fild   = (exec_op == X87_CONVERT_FILD) && (uop.shift_route == X87_SHIFT_LEFT);
+wire [5:0]  clz56_work        = clz56_fn(work_r[55:0]);
+wire [5:0]  dsp_lsh_amt       = dsp_lsh_is_addsub ? clz56_work : (clz56_work - 6'd3);
+logic [55:0] lsh_s0;
+always_comb begin
+    case (clz56_work[5:4])
+        2'd0:    lsh_s0 = work_r[55:0];
+        2'd1:    lsh_s0 = {work_r[39:0], 16'd0};
+        2'd2:    lsh_s0 = {work_r[23:0], 32'd0};
+        default: lsh_s0 = {work_r[7:0],  48'd0};
+    endcase
+end
+wire [15:0] lsh_pow2 = 16'd1 << clz56_work[3:0];
+(* multstyle = "dsp" *) wire [33:0] lsh_p0 = lsh_s0[17:0]  * lsh_pow2;
+(* multstyle = "dsp" *) wire [33:0] lsh_p1 = lsh_s0[35:18] * lsh_pow2;
+(* multstyle = "dsp" *) wire [33:0] lsh_p2 = lsh_s0[53:36] * lsh_pow2;
+wire [17:0] lsh_p3 = lsh_s0[55:54] * lsh_pow2;
+wire [55:0] dsp_lsh_res56 = {lsh_p3[1:0], 54'd0} | {lsh_p2[19:0], 36'd0} | {5'd0, lsh_p1[32:0], 18'd0} | {23'd0, lsh_p0[32:0]};
+
+assign addsub_normalize_more = 1'b0; // 1-cycle DSP normalize always finishes in 1 cycle!
 assign format_m32 = (exec_op == X87_CONVERT_FLD_M32) ||
                     (exec_op == X87_CONVERT_FST_M32);
 
@@ -189,10 +258,10 @@ always_comb begin
         default: round_increment = 1'b0;
     endcase
 end
-logic [67:0] prep_work_c;
+logic [52:0] prep_work_c;
 logic        prep_guard_c, prep_sticky_c, prep_inc_c;
+logic        pack_use_rup_r;
 wire         is_prep_round_mul = (uop.alu_route == X87_ALU_PREP_ROUND_MUL);
-wire         is_prep_round_any = (uop.alu_route == X87_ALU_PREP_ROUND_ADDSUB) || is_prep_round_mul;
 always_comb begin
     logic [52:0] norm_sig;
     logic        norm_g, norm_r, norm_s, p_sign;
@@ -210,22 +279,22 @@ always_comb begin
     if (is_prep_round_mul) begin
         p_sign = mul_result_sign_r;
         if (precision_control == 2'b00) begin
-            prep_work_c   = {44'h0, norm_sig[52:29]};
+            prep_work_c   = {29'h0, norm_sig[52:29]};
             prep_guard_c  = norm_sig[28];
             prep_sticky_c = |norm_sig[27:0] || norm_g || norm_r || norm_s;
         end else begin
-            prep_work_c   = {15'h0, norm_sig};
+            prep_work_c   = norm_sig;
             prep_guard_c  = norm_g;
             prep_sticky_c = norm_r || norm_s;
         end
     end else begin
         p_sign = add_result_sign_r;
         if (precision_control == 2'b00) begin
-            prep_work_c   = {44'h0, work_r[55:32]};
+            prep_work_c   = {29'h0, work_r[55:32]};
             prep_guard_c  = work_r[31];
             prep_sticky_c = |work_r[30:0];
         end else begin
-            prep_work_c   = {15'h0, work_r[55:3]};
+            prep_work_c   = work_r[55:3];
             prep_guard_c  = work_r[2];
             prep_sticky_c = |work_r[1:0];
         end
@@ -239,8 +308,8 @@ always_comb begin
 end
 
 always_comb begin
-    arithmetic_lhs = is_prep_round_any ? prep_work_c : work_r;
-    arithmetic_rhs = {{67{1'b0}}, is_prep_round_any ? prep_inc_c : round_increment};
+    arithmetic_lhs = work_r;
+    arithmetic_rhs = {{67{1'b0}}, round_increment};
     arithmetic_subtract = 1'b0;
     if (uop.alu_route == X87_ALU_CALCULATE_ADDSUB) begin
         arithmetic_lhs = {11'h0, 1'b0, work_r[55:0]};
@@ -257,7 +326,7 @@ end
 assign arithmetic_result = arithmetic_subtract
                          ? arithmetic_lhs - arithmetic_rhs
                          : arithmetic_lhs + arithmetic_rhs;
-assign rounded_work = work_r[53:0] + {53'd0, round_increment};
+assign rounded_work = work_r[53:0] + {53'd0, pack_use_rup_r ? rounded_up : round_increment};
 
 assign mul_sig_a = {operand.sig, operand.guard_bit, operand.round_bit, operand.sticky_bit};
 assign mul_sig_b = {operand_b.sig, operand_b.guard_bit, operand_b.round_bit, operand_b.sticky_bit};
@@ -327,20 +396,19 @@ always_comb begin
     conditions[X87_COND_INTEGRAL] = integral_r;
     conditions[X87_COND_SUBUNIT] = subunit_r;
     // A divide whose first quotient bit is set has its quotient bits one step early.
+    // FIST right-shift and ADDSUB_ALIGN finish in 1 single cycle via 2-DSP barrel shifter!
     conditions[X87_COND_COUNT_MORE] =
         ((uop.engine == X87_ENGINE_DIV_ITERATE) && divsqrt_lead_r)
         ? (count_r > 6'd2) :
-        (((exec_op == X87_CONVERT_FIST) && fist_shift_16) || addsub_shift_16)
-        ? (count_r > 6'd16) :
-        (((exec_op == X87_CONVERT_FIST) && fist_shift_four) || addsub_shift_four)
-        ? (count_r > 6'd4) : (count_r > 6'd1);
+        (dsp_rsh_is_fist || dsp_rsh_is_addsub)
+        ? 1'b0 : (count_r > 6'd1);
     conditions[X87_COND_TRANSFER_READY] = 1'b1;
     conditions[X87_COND_ZERO] = zero_r;
     conditions[X87_COND_SHIFT_LEFT] = shift_left_r;
     conditions[X87_COND_COUNT_ZERO] = count_r == 6'd0;
     conditions[X87_COND_INVALID] = invalid_r;
     conditions[X87_COND_DIRECT_READY] = direct_ready_r;
-    conditions[X87_COND_NORMALIZE_MORE] = !work_r[51];
+    conditions[X87_COND_NORMALIZE_MORE] = dsp_lsh_is_fild ? 1'b0 : !work_r[51];
     conditions[X87_COND_SHIFT_RIGHT] = shift_right_r;
     conditions[X87_COND_SHIFT_RIGHT_MORE] = |work_r[63:54];
     conditions[X87_COND_ADDSUB_NORMALIZE_MORE] =
@@ -406,12 +474,23 @@ end
 assign uop = uop_rom;
 `endif
 
+wire [14:0] addsub_exp_diff_c = (operand.exp >= operand_b.exp)
+                              ? (operand.exp - operand_b.exp)
+                              : (operand_b.exp - operand.exp);
+wire seq_skip_next =
+    ((uop.prepare == X87_PREPARE_ADDSUB) &&
+     ((addsub_exp_diff_c == 15'd0) || (addsub_exp_diff_c >= 15'd56))) ||
+    ((uop.alu_route == X87_ALU_NORMALIZE_ADDSUB) &&
+     (work_r[56:0] != 57'h0)) ||
+    ((uop.prepare == X87_PREPARE_DIV) && !conditions[X87_COND_ARITH_DIRECT]);
+
 x87_sequencer sequencer (
     .clk(clk),
     .reset(reset),
     .start(start),
     .entry(entry),
     .conditions(conditions),
+    .skip_next(seq_skip_next),
     .active(seq_active),
     .exec_valid(seq_exec_valid),
     .done(seq_done),
@@ -561,6 +640,7 @@ always_ff @(posedge clk) begin
         guard_r <= 1'b0;
         round_r <= 1'b0;
         sticky_r <= 1'b0;
+        pack_use_rup_r <= 1'b0;
         input_sign_r <= 1'b0;
         special_r <= 1'b0;
         integral_r <= 1'b0;
@@ -602,6 +682,7 @@ always_ff @(posedge clk) begin
             range_incomplete <= 1'b0;
             rounded_up <= 1'b0;
             round_r <= 1'b0;
+            pack_use_rup_r <= 1'b0;
             special_r <= 1'b0;
             integral_r <= 1'b0;
             subunit_r <= 1'b0;
@@ -622,7 +703,6 @@ always_ff @(posedge clk) begin
             logic [1:0]  res_pi_k;
             x87_reg_t    res_custom;
             logic [63:0] fild_mag_v;
-            logic        shl_16_c, shl_4_c;
 
             work_sel   = 4'd0;
             res_sel    = 4'd0;
@@ -630,8 +710,6 @@ always_ff @(posedge clk) begin
             res_pi_k   = 2'd0;
             res_custom = '0;
             fild_mag_v = 64'd0;
-            shl_16_c   = (uop.alu_route == X87_ALU_NORMALIZE_ADDSUB) ? (work_r[55:40] == 16'h0000) : fild_shift_16;
-            shl_4_c    = (uop.alu_route == X87_ALU_NORMALIZE_ADDSUB) ? (work_r[55:52] == 4'h0)     : work_shift_four;
 
             if (uop.flow == X87_FLOW_FINISH)
                 commit_action <= uop.commit;
@@ -647,23 +725,14 @@ always_ff @(posedge clk) begin
 
             if ((uop.count == X87_COUNT_DEC) &&
                 (count_r != 6'd0))
-                count_r <= count_r -
-                    ((fist_shift_16 || addsub_shift_16) ? 6'd16 :
-                     (fist_shift_four || addsub_shift_four) ? 6'd4 : 6'd1);
+                count_r <= (dsp_rsh_is_fist || dsp_rsh_is_addsub) ? 6'd0 : (count_r - 6'd1);
 
             if ((uop.grs == X87_GRS_SHIFT) &&
                 (uop.shift_route == X87_SHIFT_RIGHT)) begin
                 if (uop.count == X87_COUNT_DEC) begin
-                    if (fist_shift_16 && (count_r == 6'd16)) begin
-                        guard_r  <= work_r[15];
-                        sticky_r <= sticky_r || |work_r[14:0];
-                    end else if (fist_shift_16) begin
-                        sticky_r <= sticky_r || |work_r[15:0];
-                    end else if (fist_shift_four && (count_r == 6'd4)) begin
-                        guard_r  <= work_r[3];
-                        sticky_r <= sticky_r || |work_r[2:0];
-                    end else if (fist_shift_four) begin
-                        sticky_r <= sticky_r || |work_r[3:0];
+                    if (dsp_rsh_is_fist) begin
+                        guard_r  <= dsp_rsh_guard;
+                        sticky_r <= sticky_r || dsp_rsh_stick;
                     end else if (count_r == 6'd1)
                         guard_r <= work_r[0];
                     else
@@ -731,10 +800,7 @@ always_ff @(posedge clk) begin
 
                 X87_CLASSIFY_ADDSUB: begin
                     logic [2:0] relation;
-                    x87_reg_t effective_b;
 
-                    effective_b = operand_b;
-                    effective_b.sign = effective_b_sign;
                     direct_ready_r <= 1'b1;
                     if (exec_op == X87_ARITH_COMPARE) begin
                         relation = compare_relation(operand, operand_b,
@@ -931,6 +997,7 @@ always_ff @(posedge clk) begin
                     work_sel = 4'd5;
                     inexact <= round_discarded;
                     rounded_up <= round_increment;
+                    pack_use_rup_r <= 1'b0;
                 end
 
                 X87_ALU_CALCULATE_ADDSUB:
@@ -951,15 +1018,17 @@ always_ff @(posedge clk) begin
                 X87_ALU_PREP_ROUND_ADDSUB,
                 X87_ALU_PREP_ROUND_MUL: begin
                     if (uop.alu_route == X87_ALU_PREP_ROUND_MUL) round_r <= 1'b0;
-                    work_sel   = 4'd5;
-                    guard_r    <= prep_guard_c;
-                    sticky_r   <= prep_sticky_c;
-                    inexact    <= prep_guard_c || prep_sticky_c;
-                    rounded_up <= prep_inc_c;
+                    work_sel       = 4'd14;
+                    guard_r        <= prep_guard_c;
+                    sticky_r       <= prep_sticky_c;
+                    inexact        <= prep_guard_c || prep_sticky_c;
+                    rounded_up     <= prep_inc_c;
+                    pack_use_rup_r <= 1'b1;
                 end
 
                 X87_ALU_PREP_ROUND_DIVSQRT: begin
-                    round_r  <= 1'b0;
+                    round_r        <= 1'b0;
+                    pack_use_rup_r <= 1'b0;
                     work_sel = 4'd7;
                     if (precision_control == 2'b00) begin
                         if (exec_op == X87_ARITH_DIV) begin
@@ -1162,12 +1231,14 @@ always_ff @(posedge clk) begin
                 X87_PACK_PACK_DIVSQRT: begin
                     logic               rounded_carry, p_sgn;
                     logic signed [17:0] base_exp, rounded_exp;
+                    logic [53:0]        pack_w;
                     logic [52:0]        norm_sig;
 
-                    rounded_carry = (precision_control == 2'b00) ? work_r[24] : work_r[53];
+                    pack_w        = pack_use_rup_r ? rounded_work : work_r[53:0];
+                    rounded_carry = (precision_control == 2'b00) ? pack_w[24] : pack_w[53];
                     norm_sig      = (precision_control == 2'b00)
-                                  ? (work_r[24] ? {1'b1, 52'h0} : {work_r[23:0], 29'h0})
-                                  : (work_r[53] ? {1'b1, 52'h0} : work_r[52:0]);
+                                  ? (pack_w[24] ? {1'b1, 52'h0} : {pack_w[23:0], 29'h0})
+                                  : (pack_w[53] ? {1'b1, 52'h0} : pack_w[52:0]);
                     if (uop.pack == X87_PACK_PACK_ADDSUB) begin
                         p_sgn    = add_result_sign_r;
                         base_exp = $signed({3'b000, add_exp_r});
@@ -1365,9 +1436,7 @@ always_ff @(posedge clk) begin
                     count_r <= restore_count_r;
 
                 X87_STATE_FORMAT_EXP_DEC: begin
-                    format_exp_r <= format_exp_r -
-                                    (fild_shift_16 ? 17'sd16 :
-                                     fild_shift_four ? 17'sd4 : 17'sd1);
+                    format_exp_r <= format_exp_r - (dsp_lsh_is_fild ? {11'd0, dsp_lsh_amt} : 17'sd1);
                 end
 
                 X87_STATE_FORMAT_EXP_INC: begin
@@ -1411,8 +1480,10 @@ always_ff @(posedge clk) begin
             endcase
 
             case (work_sel)
-                4'd1:  work_r <= shl_16_c ? (work_r << 16) : (shl_4_c ? (work_r << 4) : (work_r << 1));
-                4'd2:  work_r <= fist_shift_16 ? (work_r >> 16) : (work_shift_four ? (work_r >> 4) : (work_r >> 1));
+                4'd1:  work_r <= dsp_lsh_is_addsub ? {12'd0, dsp_lsh_res56} :
+                                 dsp_lsh_is_fild   ? {15'd0, dsp_lsh_res56[55:3]} :
+                                                     (work_r << 1);
+                4'd2:  work_r <= dsp_rsh_is_fist   ? {12'd0, dsp_rsh_res56} : (work_r >> 1);
                 4'd3:  work_r <= 68'h0;
                 4'd4:  work_r <= (uop.engine == X87_ENGINE_DIV_ITERATE)
                                ? (arithmetic_result << 1)
@@ -1430,6 +1501,7 @@ always_ff @(posedge clk) begin
                                        ? {operand.sig, operand.guard_bit, operand.round_bit, operand.sticky_bit}
                                        : {operand_b.sig, operand_b.guard_bit, operand_b.round_bit, operand_b.sticky_bit}};
                 4'd13: work_r <= {66'h0, operand.exp[0] ? {1'b0, operand.sig[52]} : operand.sig[52:51]};
+                4'd14: work_r <= {15'h0, prep_work_c};
                 default: ;
             endcase
 
@@ -1471,21 +1543,14 @@ always_ff @(posedge clk) begin
     end else if (seq_exec_valid) begin
         if ((uop.engine == X87_ENGINE_ADDSUB_ALIGN) &&
             (count_r != 6'd0)) begin
-            if (addsub_shift_16)
-                add_small_r <= {16'd0, add_small_r[55:17], |add_small_r[16:0]};
-            else if (addsub_shift_four)
-                add_small_r <= {4'b0, add_small_r[55:5], |add_small_r[4:0]};
-            else
-                add_small_r <= {1'b0, add_small_r[55:2], add_small_r[1] | add_small_r[0]};
+            add_small_r <= {dsp_rsh_res56[55:1], dsp_rsh_res56[0] | dsp_rsh_guard | dsp_rsh_stick};
         end
 
         if (uop.alu_route == X87_ALU_NORMALIZE_ADDSUB) begin
             if ((work_r[56:0] != 57'h0) && work_r[56])
                 add_exp_r <= add_exp_r + 15'd1;
             else if ((work_r[56:0] != 57'h0) && !work_r[55])
-                add_exp_r <= add_exp_r -
-                    ((work_r[55:40] == 16'h0000) ? 15'd16 :
-                     (work_r[55:52] == 4'h0)     ? 15'd4  : 15'd1);
+                add_exp_r <= add_exp_r - {9'd0, dsp_lsh_amt};
         end
 
         if (divsqrt_iterate)

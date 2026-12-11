@@ -10,6 +10,7 @@ module x87_sequencer
     input  logic          start,       // Launch entry; accepted only while executor is idle.
     input  logic    [7:0] entry,       // Operation-specific control-store entry.
     input  logic   [31:0] conditions,  // Predicates derived from registered executor state.
+    input  logic          skip_next,   // Advance uaddr+2 on fallthrough (skip zero-work align/branch).
     output logic          active,      // Numeric microprogram owns the executor.
     output logic          exec_valid,  // Current uop may update its owned state.
     output logic          done,        // FINISH pulse; commit is carried by current uop.
@@ -31,17 +32,17 @@ assign exec_valid = active;
 assign condition_true = conditions[uop.condition];
 
 always_comb begin
-    flow_addr = uaddr + 8'd1;
+    flow_addr = skip_next ? (uaddr + 8'd2) : (uaddr + 8'd1);
     case (uop.flow)
         X87_FLOW_JUMP:
             flow_addr = uop.target;
         X87_FLOW_BRANCH,
         X87_FLOW_LOOP:
-            flow_addr = condition_true ? uop.target : uaddr + 8'd1;
+            flow_addr = condition_true ? uop.target : (skip_next ? (uaddr + 8'd2) : (uaddr + 8'd1));
         X87_FLOW_WAIT:
             flow_addr = condition_true ? uaddr + 8'd1 : uaddr;
         default:
-            flow_addr = uaddr + 8'd1;
+            flow_addr = skip_next ? (uaddr + 8'd2) : (uaddr + 8'd1);
     endcase
 
     fetch_addr = start ? entry : flow_addr;

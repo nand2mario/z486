@@ -168,14 +168,11 @@ wire [31:0] dcache_cpu_wdata = normal_cache_req ? dcache_req_wdata
                                                 : fast_store_wdata;
 wire [3:0] dcache_cpu_be = normal_cache_req ? dcache_req_be : fast_store_be;
 wire dcache_cpu_write = use_norm_pr ? dcache_req_write : 1'b1;
-// WR_FAST already owns a translated physical address.  Its request must also
-// own the synchronous RAM preread; leaving the normal paging preread here
-// makes the following S_LOOKUP compare against an unrelated set.
-wire [11:0] dcache_cpu_preread_offset = use_norm_pr
-                                      ? dcache_req_preread_offset
-                                      : fast_store_phys_addr[11:0];
-wire dcache_cpu_preread_priority = fast_store_valid ||
-                                   dcache_req_preread_priority;
+wire [11:0] dcache_cpu_preread_offset = dcache_req_preread_offset;
+// Stores use dedicated Read Port 1 (st_tag_way0..3) and Write Port B, so
+// only demand READS ever claim Read Port 0 over D2 VIPT probes!
+wire dcache_cpu_preread_priority = dcache_req_preread_priority &&
+                                   !dcache_req_write;
 
 wire dcache_read_accept = normal_cache_req && !dcache_req_write && dcache_cpu_ready;
 wire icache_read_accept = icache_req_valid && icache_cpu_ready;
@@ -184,27 +181,20 @@ wire dcache_read_done = dcache_cpu_resp_valid &&
 wire icache_read_done = icache_cpu_resp_valid &&
                         (icache_cpu_rd_pending || icache_read_accept);
 
-logic       icache_write_snoop_pending;
-logic [31:0] icache_write_snoop_addr_r;
-logic [31:0] icache_write_snoop_data_r;
-logic  [3:0] icache_write_snoop_be_r;
-// Normally the I-cache consumes the D-cache's registered S_LOOKUP store
-// directly.  The one-entry pending slot only resolves an external invalidate
-// collision (or holds the following store while an older pending patch is
-// consumed), preserving invalidate priority without returning to live paging
-// request signals.
-wire icache_write_patch_valid = !snoop_valid &&
-                                (icache_write_snoop_pending ||
-                                 dcache_store_patch_valid);
-wire [31:0] icache_write_patch_addr = icache_write_snoop_pending
-                                    ? icache_write_snoop_addr_r
-                                    : dcache_store_patch_addr;
-wire [31:0] icache_write_patch_data = icache_write_snoop_pending
-                                    ? icache_write_snoop_data_r
-                                    : dcache_store_patch_data;
-wire [3:0] icache_write_patch_be = icache_write_snoop_pending
-                                 ? icache_write_snoop_be_r
-                                 : dcache_store_patch_be;
+// 4-slot I-cache write-invalidate skid FIFO: passes W-stage invalidations
+// straight through when empty and !snoop_valid, and absorbs DMA snoop
+// collisions so store_patch_busy is purely registered.
+logic [31:0] icp_addr_r [0:3];
+logic  [1:0] icp_head_r, icp_tail_r;
+logic  [2:0] icp_cnt_r;
+wire         icp_has_pend = (icp_cnt_r != 3'd0);
+wire         icp_pop      = !snoop_valid && icp_has_pend;
+wire         icp_push     = dcache_store_patch_valid && (snoop_valid || icp_has_pend);
+wire         l1_stores_drained;
+
+assign dcache_stores_drained    = l1_stores_drained && !icp_has_pend;
+wire   icache_write_patch_valid = !snoop_valid && (icp_has_pend || dcache_store_patch_valid);
+wire [31:0] icache_write_patch_addr = icp_has_pend ? icp_addr_r[icp_tail_r] : dcache_store_patch_addr;
 
 assign fast_store_accepted = fast_store_valid && dcache_cpu_wr_ready;
 
@@ -212,27 +202,25 @@ assign icache_req_accepted = icache_cpu_ready;
 assign icache_req_complete = icache_cpu_resp_valid;
 assign icache_rdata = icache_cpu_line;
 
-// Cache-side request tracking and the I-cache write-patch slot.
+// Cache-side request tracking and the I-cache write-patch skid FIFO.
 always_ff @(posedge clk) begin
     if (!reset_n) begin
         dcache_cpu_rd_pending <= 1'b0;
         icache_cpu_rd_pending <= 1'b0;
-        icache_write_snoop_pending <= 1'b0;
-        icache_write_snoop_addr_r <= 32'h0;
-        icache_write_snoop_data_r <= 32'h0;
-        icache_write_snoop_be_r <= 4'h0;
-    end else begin
-        if (dcache_store_patch_valid &&
-            (snoop_valid || icache_write_snoop_pending)) begin
-            // The pending patch, when present, is consumed on this edge. Keep
-            // the newly accepted store for the following cycle.
-            icache_write_snoop_pending <= 1'b1;
-            icache_write_snoop_addr_r <= dcache_store_patch_addr;
-            icache_write_snoop_data_r <= dcache_store_patch_data;
-            icache_write_snoop_be_r <= dcache_store_patch_be;
-        end else if (icache_write_snoop_pending && !snoop_valid) begin
-            icache_write_snoop_pending <= 1'b0;
+        icp_head_r <= 2'd0;
+        icp_tail_r <= 2'd0;
+        icp_cnt_r  <= 3'd0;
+        for (int k = 0; k < 4; k++) begin
+            icp_addr_r[k] <= 32'h0;
         end
+    end else begin
+        if (icp_push) begin
+            icp_addr_r[icp_head_r] <= dcache_store_patch_addr;
+            icp_head_r             <= icp_head_r + 2'd1;
+        end
+        if (icp_pop)
+            icp_tail_r <= icp_tail_r + 2'd1;
+        icp_cnt_r <= icp_cnt_r + {2'd0, icp_push} - {2'd0, icp_pop};
 
         if (dcache_read_accept && !dcache_read_done)
             dcache_cpu_rd_pending <= 1'b1;
@@ -268,9 +256,9 @@ l1_cache #(
     .cpu_uncacheable(1'b0),
     .cpu_ready(dcache_cpu_ready),
     .cpu_wr_ready(dcache_cpu_wr_ready),
-    .store_patch_busy(snoop_valid || icache_write_snoop_pending),
+    .store_patch_busy(icp_cnt_r >= 3'd2),
     .cpu_resp_valid(dcache_cpu_resp_valid),
-    .stores_drained(dcache_stores_drained),
+    .stores_drained(l1_stores_drained),
     .store_patch_addr(dcache_store_patch_addr),
     .store_patch_data(dcache_store_patch_data),
     .store_patch_be(dcache_store_patch_be),
@@ -323,15 +311,14 @@ l1_icache #(
     .mem_be(icache_mem_be),
     .mem_burstcount(icache_mem_burstcount),
     .mem_busy(ext_valid_r || direct_rd_pending || dcache_read_pending ||
-              dcache_mem_valid),
+              dcache_mem_valid || !dcache_stores_drained),
     .mem_valid(icache_mem_valid),
     .mem_ready(icache_mem_ready),
     .mem_resp_valid(icache_mem_resp_valid),
     .mem_line_resp_valid(icache_mem_line_resp_valid),
     .patch_addr(icache_write_patch_addr),
-    .patch_data(icache_write_patch_data),
-    .patch_be(icache_write_patch_be),
     .patch_valid(icache_write_patch_valid),
+    .patch_queue_busy(icp_has_pend),
     .invalidate_addr(snoop_addr),
     .invalidate_valid(snoop_valid),
     .cache_enable(cache_enable)

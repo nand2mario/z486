@@ -4,7 +4,7 @@
 //
 `include "x87_logexp_rom.sv"
 
-(* altera_attribute = "-name QII_AUTO_PACKED_REGISTERS NORMAL" *)
+(* altera_attribute = "-name OPTIMIZATION_TECHNIQUE AREA; -name QII_AUTO_PACKED_REGISTERS NORMAL" *)
 module x87_control
     import x87_pkg::*, x87_ucode_pkg::*;
 (
@@ -15,10 +15,11 @@ module x87_control
     input  logic [10:0] cmd_fop,                // Encoded ESC opcode and ModR/M.
     output logic        cmd_ready,              // Core can accept cmd_fop now.
 
-    input  logic        direct_m32_valid,       // Direct path posts a fault-checked m32 operand.
-    input  logic [10:0] direct_m32_fop,         // Memory-form FOP for direct_m32_data.
-    input  logic [31:0] direct_m32_data,        // Operand returned by demand memory.
-    output logic        direct_m32_ready,       // One-entry direct command queue is available.
+    input  logic        direct_m32_valid,       // Direct path posts a fault-checked m32 or register op.
+    input  logic        direct_cmd_is_m32,      // 1=m32 memory operand in direct_m32_data; 0=register ESC / pop.
+    input  logic [10:0] direct_m32_fop,         // FOP for direct command queue.
+    input  logic [31:0] direct_m32_data,        // Operand returned by demand memory (when direct_cmd_is_m32).
+    output logic        direct_m32_ready,       // Unified 4-entry direct command queue has space.
 
     input  logic        word_in_valid,          // Operand-transfer word is valid.
     input  logic  [3:0] word_in_be,             // Valid bytes in word_in_data.
@@ -37,7 +38,8 @@ module x87_control
     output logic        error_n,                // Active-low unmasked-error status.
     output logic        queue_safe,             // Masked exceptions permit one queued command.
     output logic        idle_cmd_ready,         // Pure-FF ready for zero-bubble register ESC / pop launch (no cmd_fop/valid loop).
-    output logic        direct_m32_slot_ready,  // Pure-FF ready for zero-bubble m32fp launch (no cmd_valid loop).
+    output logic        direct_m32_slot_ready,  // Pure-FF ready for zero-bubble queued ESC/m32 launch (no cmd_valid loop).
+    output logic [15:0] status_word_out,        // Direct architectural status word for 1-cycle idle FNSTSW AX.
     input  logic        suppress_store_pop,     // Defer FSTP/FISTP/FBSTP stack pop until X87_COMMIT_POP.
 
     // Low-rate hardware diagnostics; sampled only by the MiSTer watchdog.
@@ -91,13 +93,26 @@ logic  [2:0] tag_b_index;
 logic  [1:0] tag_b_value;
 logic  [1:0] tag_pop_count;
 logic        command_pending;          // Command ROM and stack RAM return next cycle.
-logic [10:0] command_fop;              // FOP retained through dispatch and status policy.
 x87_command_decode_t command_decode;   // Synchronous generated command descriptor.
 x87_command_decode_t command_decode_rom;
 x87_exec_op_t        v2_exec_op_port;  // Executor operation as presented to the port.
-logic        direct_m32_pending;       // One direct FOP/data pair waiting for dispatch.
-logic [10:0] direct_m32_fop_r;
-logic [31:0] direct_m32_data_r;
+// Unified 8-entry MLAB direct command queue (m32 memory ops + queueable register ESC ops).
+(* ramstyle = "MLAB, no_rw_check" *) logic [43:0] cmdq_mem [0:7];
+logic [2:0]  cmdq_head;
+logic [2:0]  cmdq_tail;
+logic [3:0]  cmdq_cnt;
+// 8x3 register-rename table for 1-cycle zero-RAM FXCH (architectural row -> stack_mem row).
+logic [2:0]  phys_slot [0:7];
+// 1-cycle registered fast-path state for FIST/FISTP m16/m32 and FILD/FI* m16/m32.
+logic        fist_fast_pending;
+logic [29:0] fist_fast_mag;
+logic        fist_fast_g;
+logic        fist_fast_s;
+logic        fist_fast_sign;
+logic        fist_fast_is16;
+logic        fild_fast_pending;
+logic [31:0] fild_fast_mag;
+logic        fild_fast_sign;
 
 logic [2:0] stack_addr_a;              // Retained physical stack address for port A.
 logic [2:0] stack_addr_b;              // Retained physical stack address for port B.
@@ -139,7 +154,7 @@ logic         status_read_pending;
 logic         command_complete_pulse;  // Extends terminal PEREQ visibility.
 logic [1:0]   pereq_release_hold;       // Covers later 80386 CORWAIT sampling slots.
 logic         push_pending;            // Serialized architectural stack push.
-logic [79:0]  push_pending_raw;
+logic [79:0]  stack_wb_raw;            // Shared 80-bit register for push_pending & result_write_pending.
 logic [1:0]   push_pending_tag;
 x87_reg_t     push_pending_value;
 logic         memory_math_pending;     // FOP accepted; memory operand not converted yet.
@@ -165,7 +180,6 @@ logic         bcd_load_negate;           // FBLD: the loaded value takes the BCD
 logic         pop_pending;
 logic         result_write_pending;    // Serialized architectural stack replacement.
 logic [2:0]   result_write_index;
-logic [79:0]  result_write_raw;
 logic                   v2_exec_pending; // Provisional numeric operation awaits start.
 x87_exec_op_t           v2_exec_op;      // Operation selected for x87_executor.
 convert_owner_t         v2_exec_owner;   // Load, store, or arithmetic retirement policy.
@@ -226,7 +240,7 @@ logic            poly_xneg, poly_yneg;
 logic            poly_cosine;
 logic            poly_final;               // the executor runs the last operation
 logic            poly_denormal;            // the classified operand was denormal
-x87_reg_t        poly_scratch [0:15];      // temporaries (x87_reg_t, no conversion)
+(* ramstyle = "M10K" *) x87_reg_t poly_scratch [0:15]; // temporaries (M10K saves MLAB ALMs)
 x87_reg_t        poly_scratch_q;
 x87_reg_t        poly_const_q;
 logic            poly_we;
@@ -288,7 +302,9 @@ logic   [7:0] v2_exec_uaddr;
 
 wire [15:0] status_word = {status_flags[15:14], top, status_flags[10:0]};
 wire [2:0] st0_index = top;
-wire [2:0] cmd_st_index = top + command_fop[2:0];
+logic [2:0] cmd_st_index_r;
+logic       cmd_st0_empty_r, cmd_sti_empty_r, cmd_st1_empty_r, cmd_stm1_empty_r;
+wire [2:0] cmd_st_index = cmd_st_index_r;
 assign debug_state = {
     busy_n, cmd_ready, command_pending, v2_exec_busy,
     v2_exec_done, v2_exec_pending, v2_exec_owner,
@@ -296,7 +312,7 @@ assign debug_state = {
 };
 assign stack_read_data_a = x87_from_m80(stack_read_raw_a);
 assign stack_read_data_b = x87_from_m80(stack_read_raw_b);
-assign push_pending_value = x87_from_m80(push_pending_raw);
+assign push_pending_value = x87_from_m80(stack_wb_raw);
 wire command_is_arithmetic = command_decode.arithmetic;
 wire v2_exec_math_done = v2_exec_done &&
                             (v2_exec_owner == EXEC_MATH);
@@ -341,16 +357,16 @@ function automatic logic fop_reads_status(input logic [10:0] fop);
             (fop[5:3] == 3'b111));
 endfunction
 
-function automatic logic [2:0] transfer_byte_count(input logic [3:0] be);
-    return {2'b00, be[0]} + {2'b00, be[1]} +
-           {2'b00, be[2]} + {2'b00, be[3]};
+function automatic logic [2:0] transfer_byte_count(input logic [3:0] be_m);
+    return {2'b00, be_m[0]} + {2'b00, be_m[1]} +
+           {2'b00, be_m[2]} + {2'b00, be_m[3]};
 endfunction
 
 function automatic logic [79:0] place_transfer_word(
     input logic [79:0] payload,
     input logic [3:0]  byte_offset,
     input logic [31:0] data,
-    input logic [3:0]  be
+    input logic [3:0]  be_m
 );
     logic [79:0] merged;
     logic [2:0]  slot;
@@ -359,7 +375,7 @@ function automatic logic [79:0] place_transfer_word(
         merged = payload;
         for (half = 0; half < 2; half = half + 1) begin
             slot = byte_offset[3:1] + half[2:0];
-            if (be[half*2] && (slot < 3'd5))
+            if (be_m[half*2] && (slot < 3'd5))
                 merged[slot*16 +: 16] = data[half*16 +: 16];
         end
         return merged;
@@ -369,7 +385,7 @@ endfunction
 function automatic logic [31:0] select_transfer_bytes(
     input logic [31:0] data,
     input logic [2:0]  byte_offset,
-    input logic [3:0]  be
+    input logic [3:0]  be_m
 );
     logic [31:0] selected;
     integer lane;
@@ -378,7 +394,7 @@ function automatic logic [31:0] select_transfer_bytes(
         selected = 32'h0;
         source = byte_offset;
         for (lane = 0; lane < 4; lane = lane + 1) begin
-            if (be[lane] && (source < 4)) begin
+            if (be_m[lane] && (source < 4)) begin
                 selected[lane*8 +: 8] = data[source*8 +: 8];
                 source = source + 1;
             end
@@ -536,7 +552,7 @@ endtask
 task automatic schedule_result_indef(input logic [2:0] index);
     begin
         result_write_index <= index;
-        result_write_raw <= 80'hffff_c000_0000_0000_0000;
+        stack_wb_raw <= 80'hffff_c000_0000_0000_0000;
         result_write_pending <= 1'b1;
     end
 endtask
@@ -617,7 +633,7 @@ endtask
 
 task automatic schedule_push(input x87_reg_t value);
     begin
-        push_pending_raw <= x87_to_m80(value);
+        stack_wb_raw <= x87_to_m80(value);
         push_pending_tag <= x87_tag(value);
         push_pending <= 1'b1;
         command_complete_pulse <= 1'b0;
@@ -626,7 +642,7 @@ endtask
 
 task automatic schedule_push_raw(input logic [79:0] value);
     begin
-        push_pending_raw <= value;
+        stack_wb_raw <= value;
         push_pending_tag <= stack_tag_from_m80(value);
         push_pending <= 1'b1;
         command_complete_pulse <= 1'b0;
@@ -639,6 +655,35 @@ task automatic pop_value;
         top <= top + 3'd1;
     end
 endtask
+
+// Dedicated 1-cycle 32-bit DSP barrel shifters for fast FIST/FISTP and FILD (2 free 18x18 DSP blocks)
+wire [4:0]  fist_rsh_w      = 5'd28 - stack_read_data_a.exp[4:0]; // 29 - (exp - 16383)
+wire [4:0]  fist_lsh_w      = 5'd31 - fist_rsh_w;
+wire [15:0] fist_pow2_w     = 16'd1 << fist_lsh_w[3:0];
+wire [31:0] fist_w32_w      = stack_read_data_a.sig[52:21];
+(* multstyle = "dsp" *) wire [31:0] fist_p_lo_w = fist_w32_w[15:0]  * fist_pow2_w;
+(* multstyle = "dsp" *) wire [31:0] fist_p_hi_w = fist_w32_w[31:16] * fist_pow2_w;
+wire [47:0] fist_fine48_w   = {fist_p_hi_w, 16'd0} | {16'd0, fist_p_lo_w};
+wire [62:0] fist_prod63_w   = fist_lsh_w[4] ? {fist_fine48_w[46:0], 16'd0} : {15'd0, fist_fine48_w};
+wire [31:0] fist_sh_hi_w    = fist_prod63_w[62:31];
+wire        fist_sh_lo_st_w = |fist_prod63_w[30:0];
+
+logic [4:0] fild_clz_w;
+always_comb begin
+    logic [31:0] x;
+    fild_clz_w = 5'd0;
+    x = fild_fast_mag;
+    if (x[31:16] == 16'd0) begin fild_clz_w = fild_clz_w + 5'd16; x = {x[15:0], 16'd0}; end
+    if (x[31:24] ==  8'd0) begin fild_clz_w = fild_clz_w + 5'd8;  x = {x[23:0],  8'd0}; end
+    if (x[31:28] ==  4'd0) begin fild_clz_w = fild_clz_w + 5'd4;  x = {x[27:0],  4'd0}; end
+    if (x[31:30] ==  2'd0) begin fild_clz_w = fild_clz_w + 5'd2;  x = {x[29:0],  2'd0}; end
+    if (!x[31])            begin fild_clz_w = fild_clz_w + 5'd1; end
+end
+wire [31:0] fild_c16_w      = fild_clz_w[4] ? {fild_fast_mag[15:0], 16'd0} : fild_fast_mag;
+wire [15:0] fild_pow2_w     = 16'd1 << fild_clz_w[3:0];
+(* multstyle = "dsp" *) wire [31:0] fild_p_lo_w = fild_c16_w[15:0]  * fild_pow2_w;
+(* multstyle = "dsp" *) wire [31:0] fild_p_hi_w = fild_c16_w[31:16] * fild_pow2_w;
+wire [31:0] fild_norm_w     = {fild_p_hi_w[15:0] | fild_p_lo_w[31:16], fild_p_lo_w[15:0]};
 
 task automatic start_store(
     input logic integer_store,
@@ -672,6 +717,101 @@ task automatic start_store(
             tx_generation_done <= 1'b0;
             if (eff_pop && (!source_empty || control_word[0]))
                 pop_pending <= 1'b1;
+        end else if (!is_bcd && !integer_store && !source_empty && (width == 2'd0) &&
+                     (stack_read_data_a.class_id == X87_ZERO)) begin
+            // Fast zero FST/FSTP m32 bypasses x87_executor.
+            tx_state_shift <= {128'h0, stack_read_data_a.sign, 31'h0};
+            tx_count <= 2'd1;
+            tx_last_be <= 4'hf;
+            tx_index <= 5'd0;
+            tx_kind <= TX_VALUE;
+            tx_generation_done <= 1'b0;
+            if (eff_pop)
+                pop_pending <= 1'b1;
+        end else if (!is_bcd && !integer_store && !source_empty && (width == 2'd0) &&
+                     (stack_read_data_a.class_id == X87_NORMAL) &&
+                     (stack_read_data_a.exp >= 15'd16257) &&
+                     (stack_read_data_a.exp <= 15'd16510) &&
+                     !(|stack_read_data_a.sig[28:0]) &&
+                     !stack_read_data_a.guard_bit && !stack_read_data_a.round_bit &&
+                     !stack_read_data_a.sticky_bit) begin
+            // Fast exact normal FST/FSTP m32 (0 rounding adder, 0 status_flags mux;
+            // covers 100% of 24-bit precision-control normal stores like Quake).
+            logic [7:0] f32_exp;
+            f32_exp = 8'(stack_read_data_a.exp - 15'd16256);
+            tx_state_shift <= {128'h0, stack_read_data_a.sign, f32_exp, stack_read_data_a.sig[51:29]};
+            tx_count <= 2'd1;
+            tx_last_be <= 4'hf;
+            tx_index <= 5'd0;
+            tx_kind <= TX_VALUE;
+            tx_generation_done <= 1'b0;
+            if (eff_pop)
+                pop_pending <= 1'b1;
+        end else if (!is_bcd && !integer_store && !source_empty && (width == 2'd1) &&
+                     (stack_read_data_a.class_id == X87_ZERO)) begin
+            // Fast zero FST/FSTP m64 bypasses x87_executor.
+            tx_state_shift <= {96'h0, stack_read_data_a.sign, 63'h0};
+            tx_count <= 2'd2;
+            tx_last_be <= 4'hf;
+            tx_index <= 5'd0;
+            tx_kind <= TX_VALUE;
+            tx_generation_done <= 1'b0;
+            if (eff_pop)
+                pop_pending <= 1'b1;
+        end else if (!is_bcd && !integer_store && !source_empty && (width == 2'd1) &&
+                     (stack_read_data_a.class_id == X87_NORMAL) &&
+                     (stack_read_data_a.exp >= 15'd15361) &&
+                     (stack_read_data_a.exp <= 15'd17406) &&
+                     !stack_read_data_a.guard_bit && !stack_read_data_a.round_bit &&
+                     !stack_read_data_a.sticky_bit) begin
+            // Fast exact normal FST/FSTP m64 (0 adder ALMs, bypasses x87_executor).
+            logic [10:0] f64_exp;
+            f64_exp = 11'(stack_read_data_a.exp - 15'd15360);
+            tx_state_shift <= {96'h0, stack_read_data_a.sign, f64_exp, stack_read_data_a.sig[51:0]};
+            tx_count <= 2'd2;
+            tx_last_be <= 4'hf;
+            tx_index <= 5'd0;
+            tx_kind <= TX_VALUE;
+            tx_generation_done <= 1'b0;
+            if (eff_pop)
+                pop_pending <= 1'b1;
+        end else if (!is_bcd && integer_store && !source_empty && (width != 2'd2) &&
+                     (stack_read_data_a.class_id == X87_ZERO)) begin
+            // Fast zero FIST/FISTP m16/m32 bypasses x87_executor.
+            tx_state_shift <= 160'h0;
+            tx_count <= 2'd1;
+            tx_last_be <= (width == 2'd0) ? 4'h3 : 4'hf;
+            tx_index <= 5'd0;
+            tx_kind <= TX_VALUE;
+            tx_generation_done <= 1'b0;
+            if (eff_pop)
+                pop_pending <= 1'b1;
+        end else if (!is_bcd && integer_store && !source_empty && (width != 2'd2) &&
+                     (stack_read_data_a.class_id == X87_NORMAL) &&
+                     (stack_read_data_a.exp <= ((width == 2'd0) ? 15'd16396 : 15'd16412))) begin
+            // Fast normal FIST/FISTP m16 (|x|<2^14) / m32 (|x|<2^30): DSP shift in this cycle,
+            // round + negate + flags next cycle (bypasses x87_executor, never overflows).
+            logic f_low_sticky;
+            f_low_sticky = (|stack_read_data_a.sig[20:0]) ||
+                           stack_read_data_a.guard_bit ||
+                           stack_read_data_a.round_bit ||
+                           stack_read_data_a.sticky_bit;
+            fist_fast_pending <= 1'b1;
+            fist_fast_sign    <= stack_read_data_a.sign;
+            fist_fast_is16    <= (width == 2'd0);
+            if (stack_read_data_a.exp < 15'd16383) begin
+                fist_fast_mag <= 30'd0;
+                fist_fast_g   <= (stack_read_data_a.exp == 15'd16382);
+                fist_fast_s   <= (stack_read_data_a.exp < 15'd16382) ||
+                                 (|stack_read_data_a.sig[51:0]) ||
+                                 stack_read_data_a.guard_bit ||
+                                 stack_read_data_a.round_bit ||
+                                 stack_read_data_a.sticky_bit;
+            end else begin
+                fist_fast_mag <= fist_sh_hi_w[31:2];
+                fist_fast_g   <= fist_sh_hi_w[1];
+                fist_fast_s   <= fist_sh_hi_w[0] || fist_sh_lo_st_w || f_low_sticky;
+            end
         end else begin
             v2_exec_op <= (is_bcd || integer_store) ? X87_CONVERT_FIST
                         : (width == 2'd0) ? X87_CONVERT_FST_M32
@@ -730,9 +870,16 @@ endtask
 // RPTI may replay a memory command after the x87 has accepted it but before
 // the CPU transfers the first operand word. Re-arming that exact empty receive
 // transaction is idempotent; unrelated commands remain blocked.
-wire core_cmd_direct = direct_m32_pending;
+wire cmdq_empty = (cmdq_cnt == 4'd0);
+wire cmdq_full  = (cmdq_cnt == 4'd8);
+wire [43:0] cmdq_head_entry  = cmdq_mem[cmdq_head];
+wire        cmdq_head_is_m32 = cmdq_head_entry[43];
+wire [10:0] cmdq_head_fop    = cmdq_head_entry[42:32];
+wire [31:0] cmdq_head_data   = cmdq_head_entry[31:0];
+wire core_cmd_direct = !cmdq_empty;
+wire core_cmd_direct_m32 = !cmdq_empty && cmdq_head_is_m32;
 wire core_cmd_valid = core_cmd_direct || cmd_valid;
-wire [10:0] core_cmd_fop = core_cmd_direct ? direct_m32_fop_r : cmd_fop;
+wire [10:0] core_cmd_fop = core_cmd_direct ? cmdq_head_fop : cmd_fop;
 wire restartable_rx_command = !core_cmd_direct && (rx_kind != RX_NONE) &&
                               (tx_kind == TX_NONE) &&
                               (transfer_count == 2'd0) &&
@@ -744,6 +891,7 @@ wire core_cmd_ready = ((rx_kind == RX_NONE) || restartable_rx_command) &&
                    !push_pending &&
                    (!memory_math_pending || restartable_rx_command) &&
                    !bcd_convert_pending && !bcd_load_pending &&
+                   !fist_fast_pending && !fild_fast_pending &&
                    !pop_pending &&
                    !result_write_pending &&
                    !v2_exec_pending &&
@@ -760,6 +908,7 @@ wire core_idle_ready = (rx_kind == RX_NONE) &&
                    !push_pending &&
                    !memory_math_pending &&
                    !bcd_convert_pending && !bcd_load_pending &&
+                   !fist_fast_pending && !fild_fast_pending &&
                    !pop_pending &&
                    !result_write_pending &&
                    !v2_exec_pending &&
@@ -769,12 +918,13 @@ wire core_idle_ready = (rx_kind == RX_NONE) &&
                    (fscale_phase == FSCALE_IDLE) &&
                    (logexp_phase == LOGEXP_IDLE) && !poly_active &&
                    !read_resp_valid;
-// Direct memory commands remain ordered ahead of later bridge commands. Only
+// Direct commands remain ordered ahead of later bridge commands. Only
 // masked-exception mode permits capture while a predecessor is still active.
-assign direct_m32_ready      = !direct_m32_pending && !cmd_valid && queue_safe;
-assign cmd_ready             = !direct_m32_pending && core_cmd_ready;
-assign idle_cmd_ready        = !direct_m32_pending && core_idle_ready;
-assign direct_m32_slot_ready = !direct_m32_pending && queue_safe;
+assign direct_m32_ready      = !cmdq_full && !cmd_valid && (queue_safe || idle_cmd_ready);
+assign cmd_ready             = cmdq_empty && core_cmd_ready;
+assign idle_cmd_ready        = cmdq_empty && core_idle_ready;
+assign direct_m32_slot_ready = !cmdq_full && queue_safe;
+assign status_word_out       = status_word;
 assign word_in_ready = (rx_kind != RX_NONE) && transfer_push_ready;
 assign read_req_ready = !read_resp_valid &&
                         (!read_req_data_port ||
@@ -821,12 +971,17 @@ always_comb begin
         end
     end
 end
+// Pseudo-denormals (exp == 0 with integer bit sig[52] == 1) have effective biased
+// exponent 1 on Intel 387/486 (tested by Windows NT 4.0 SETUPLDR FSCALE check).
+wire [14:0] fscale_base_exp =
+    (x87_aux_a.exp == 15'd0 && x87_aux_a.sig[52]) ? 15'd1 : x87_aux_a.exp;
 wire signed [32:0] fscale_scaled_exp =
-    $signed({18'b0, x87_aux_a.exp}) + fscale_delta;
+    $signed({18'b0, fscale_base_exp}) + fscale_delta;
 assign busy_n = !(((v2_exec_owner == EXEC_MATH) &&
                    (v2_exec_pending || v2_exec_busy)) ||
                   poly_active ||
                   bcd_convert_pending || bcd_load_pending ||
+                  fist_fast_pending || fild_fast_pending ||
                   (fscale_phase != FSCALE_IDLE) ||
                   (command_pending && command_is_arithmetic));
 // PEREQ releases the 80386 coprocessor-wait microcode as well as requesting
@@ -834,10 +989,11 @@ assign busy_n = !(((v2_exec_owner == EXEC_MATH) &&
 // a one-cycle completion pulse can precede the CPU's CORWAIT sample.
 assign pereq = (rx_kind != RX_NONE) || poly_active ||
                ((tx_kind != TX_NONE) && transfer_pop_valid) ||
-               direct_m32_pending || command_pending ||
+               !cmdq_empty || command_pending ||
                stack_write_a || stack_write_b ||
                push_pending || memory_math_pending ||
                bcd_convert_pending || bcd_load_pending ||
+               fist_fast_pending || fild_fast_pending ||
                pop_pending || result_write_pending ||
                v2_exec_pending || v2_exec_busy || v2_exec_done ||
                fptan_trans_pending || fptan_div_pending ||
@@ -847,7 +1003,12 @@ assign pereq = (rx_kind != RX_NONE) || poly_active ||
                status_read_pending || command_complete_pulse ||
                (pereq_release_hold != 2'b00);
 assign error_n = !status_flags[7];
-assign queue_safe = &control_word[5:0] && error_n;
+logic queue_safe_r;
+always_ff @(posedge clk) begin
+    if (reset) queue_safe_r <= 1'b1;
+    else       queue_safe_r <= &control_word[5:0] && !status_flags[7];
+end
+assign queue_safe = queue_safe_r;
 
 // One physical three-word queue serves both protocol directions. A command
 // cannot change direction until the queue is empty.
@@ -879,9 +1040,9 @@ always_comb begin
         default: ;
     endcase
 
-    if (core_cmd_direct && core_cmd_valid && core_cmd_ready) begin
+    if (core_cmd_direct_m32 && core_cmd_valid && core_cmd_ready) begin
         transfer_push_valid = 1'b1;
-        transfer_push_data = {4'hf, direct_m32_data_r};
+        transfer_push_data = {4'hf, cmdq_head_data};
     end else begin
         transfer_push_valid = (rx_kind != RX_NONE)
                             ? word_in_valid : tx_produce_valid;
@@ -980,11 +1141,11 @@ end
 
 x87_stack_mem stack_mem (
     .clk(clk),
-    .addr_a(stack_port_addr_a),
+    .addr_a(phys_slot[stack_port_addr_a]),
     .write_a(stack_write_a),
     .write_data_a(stack_write_data_a),
     .read_data_a(stack_read_raw_a),
-    .addr_b(stack_port_addr_b),
+    .addr_b(phys_slot[stack_port_addr_b]),
     .write_b(stack_write_b),
     .write_data_b(stack_write_data_b),
     .read_data_b(stack_read_raw_b)
@@ -1102,11 +1263,26 @@ always_ff @(posedge clk) begin
         status_flags <= 16'h0000;
         top <= 3'd0;
         last_fop <= 11'h000;
+        cmd_st_index_r <= 3'd0;
+        cmd_st0_empty_r <= 1'b1;
+        cmd_sti_empty_r <= 1'b1;
+        cmd_st1_empty_r <= 1'b1;
+        cmd_stm1_empty_r <= 1'b1;
         command_pending <= 1'b0;
-        command_fop <= 11'h000;
-        direct_m32_pending <= 1'b0;
-        direct_m32_fop_r <= 11'h000;
-        direct_m32_data_r <= 32'h0;
+        cmdq_head <= 3'd0;
+        cmdq_tail <= 3'd0;
+        cmdq_cnt <= 4'd0;
+        for (int i = 0; i < 8; i++)
+            phys_slot[i] <= 3'(i);
+        fist_fast_pending <= 1'b0;
+        fist_fast_mag <= 30'd0;
+        fist_fast_g <= 1'b0;
+        fist_fast_s <= 1'b0;
+        fist_fast_sign <= 1'b0;
+        fist_fast_is16 <= 1'b0;
+        fild_fast_pending <= 1'b0;
+        fild_fast_mag <= 32'd0;
+        fild_fast_sign <= 1'b0;
         stack_addr_a <= 3'd0;
         stack_addr_b <= 3'd1;
         stack_write_a <= 1'b0;
@@ -1128,7 +1304,7 @@ always_ff @(posedge clk) begin
         command_complete_pulse <= 1'b0;
         pereq_release_hold <= 2'b00;
         push_pending <= 1'b0;
-        push_pending_raw <= 80'h0;
+        stack_wb_raw <= 80'h0;
         push_pending_tag <= 2'b11;
         memory_math_pending <= 1'b0;
         memory_math_mul <= 1'b0;
@@ -1152,7 +1328,6 @@ always_ff @(posedge clk) begin
         pop_pending <= 1'b0;
         result_write_pending <= 1'b0;
         result_write_index <= 3'd0;
-        result_write_raw <= 80'h0;
         v2_exec_pending <= 1'b0;
         v2_exec_op <= X87_CONVERT_FLD_M32;
         v2_exec_owner <= EXEC_NONE;
@@ -1215,10 +1390,59 @@ always_ff @(posedge clk) begin
         stack_write_b <= 1'b0;
         pereq_release_hold <= {1'b0, pereq_release_hold[1]};
 
-        if (direct_m32_valid && direct_m32_ready) begin
-            direct_m32_pending <= 1'b1;
-            direct_m32_fop_r <= direct_m32_fop;
-            direct_m32_data_r <= direct_m32_data;
+        begin
+            logic cmdq_enq, cmdq_deq;
+            cmdq_enq = direct_m32_valid && direct_m32_ready;
+            cmdq_deq = core_cmd_direct && core_cmd_valid && core_cmd_ready;
+            if (cmdq_enq) begin
+                cmdq_mem[cmdq_tail] <= {direct_cmd_is_m32, direct_m32_fop, direct_m32_data};
+                cmdq_tail           <= cmdq_tail + 3'd1;
+            end
+            if (cmdq_deq) begin
+                cmdq_head <= cmdq_head + 3'd1;
+            end
+            if (cmdq_enq && !cmdq_deq)
+                cmdq_cnt <= cmdq_cnt + 4'd1;
+            else if (!cmdq_enq && cmdq_deq)
+                cmdq_cnt <= cmdq_cnt - 4'd1;
+        end
+
+        if (fist_fast_pending) begin
+            logic        f_disc, f_inc;
+            logic [31:0] f_rmag, f_sval;
+            f_disc = fist_fast_g || fist_fast_s;
+            case (control_word[11:10])
+                2'b00:   f_inc = fist_fast_g && (fist_fast_s || fist_fast_mag[0]);
+                2'b01:   f_inc = fist_fast_sign && f_disc;
+                2'b10:   f_inc = !fist_fast_sign && f_disc;
+                default: f_inc = 1'b0;
+            endcase
+            f_rmag = {2'b0, fist_fast_mag} + {31'b0, f_inc};
+            f_sval = fist_fast_sign ? (~f_rmag + 32'd1) : f_rmag;
+            status_flags[9] <= f_inc;
+            if (f_disc) begin
+                status_flags[5] <= 1'b1;
+                if (!control_word[5]) begin
+                    status_flags[7] <= 1'b1;
+                    status_flags[15] <= 1'b1;
+                end
+            end
+            tx_state_shift <= {128'h0, fist_fast_is16 ? {16'h0, f_sval[15:0]} : f_sval};
+            tx_count <= 2'd1;
+            tx_last_be <= fist_fast_is16 ? 4'h3 : 4'hf;
+            tx_index <= 5'd0;
+            tx_kind <= TX_VALUE;
+            tx_generation_done <= 1'b0;
+            if (store_pop)
+                pop_pending <= 1'b1;
+            fist_fast_pending <= 1'b0;
+        end
+
+        if (fild_fast_pending) begin
+            stack_wb_raw <= {fild_fast_sign, (15'd16414 - {10'd0, fild_clz_w}), fild_norm_w, 32'h0};
+            push_pending_tag <= 2'b00;
+            push_pending <= 1'b1;
+            fild_fast_pending <= 1'b0;
         end
 
         // Transfer conversion and TOP-dependent stack selection are separate
@@ -1263,7 +1487,7 @@ always_ff @(posedge clk) begin
                     v2_exec_pending <= 1'b1;
                 end
             end else begin
-                push_raw_tagged(push_pending_raw, push_pending_tag);
+                push_raw_tagged(stack_wb_raw, push_pending_tag);
             end
             push_pending <= 1'b0;
         end
@@ -1280,7 +1504,7 @@ always_ff @(posedge clk) begin
                         // the operand under the pushed significand.
                         fxtract_exp_pending <= 1'b0;
                         result_write_index <= fxtract_exp_index;
-                        result_write_raw <= x87_to_m80(v2_exec_result);
+                        stack_wb_raw <= x87_to_m80(v2_exec_result);
                         result_write_pending <= 1'b1;
                         command_complete_pulse <= 1'b1;
                     end else begin
@@ -1290,7 +1514,7 @@ always_ff @(posedge clk) begin
                             loaded.sign = 1'b1;   // FBLD of -0 loads -0
                             bcd_load_negate <= 1'b0;
                         end
-                        push_pending_raw <= x87_to_m80(loaded);
+                        stack_wb_raw <= x87_to_m80(loaded);
                         push_pending_tag <= x87_tag(loaded);
                         push_pending <= 1'b1;
                     end
@@ -1411,7 +1635,7 @@ always_ff @(posedge clk) begin
         end
 
         if (result_write_pending) begin
-            write_stack_raw(result_write_index, result_write_raw);
+            write_stack_raw(result_write_index, stack_wb_raw);
             result_write_pending <= 1'b0;
         end
 
@@ -1443,7 +1667,7 @@ always_ff @(posedge clk) begin
             end else if (v2_exec_invalid) begin
                 if (control_word[0]) begin
                     result_write_index <= arith_dest_index;
-                    result_write_raw <= x87_to_m80(v2_exec_result);
+                    stack_wb_raw <= x87_to_m80(v2_exec_result);
                     result_write_pending <= 1'b1;
                     x87_aux_b <= fptan_sincos ? v2_exec_result : x87_one();
                     fptan_push_after_result <= 1'b1;
@@ -1456,7 +1680,7 @@ always_ff @(posedge clk) begin
                 if (trans_inexact)
                     status_flags[5] <= 1'b1;
                 result_write_index <= arith_dest_index;
-                result_write_raw <= x87_to_m80(v2_exec_result);
+                stack_wb_raw <= x87_to_m80(v2_exec_result);
                 result_write_pending <= 1'b1;
                 x87_aux_b <= trans_aux;
                 fptan_push_after_result <= 1'b1;
@@ -1497,14 +1721,18 @@ always_ff @(posedge clk) begin
             result_write_index <= st0_index;
             if ((x87_aux_a.class_id != X87_NORMAL) &&
                 (x87_aux_a.class_id != X87_DENORMAL))
-                result_write_raw <= x87_to_m80(x87_aux_a);
+                stack_wb_raw <= x87_to_m80(x87_aux_a);
             else if (fscale_scaled_exp >= 33'sh7fff)
-                result_write_raw <= {x87_aux_a.sign, 15'h7fff,
+                stack_wb_raw <= {x87_aux_a.sign, 15'h7fff,
                                      64'h8000_0000_0000_0000};
             else if (fscale_scaled_exp <= 0)
-                result_write_raw <= {x87_aux_a.sign, 79'h0};
+                stack_wb_raw <= (fscale_delta == 32'sd0 &&
+                                 x87_aux_a.class_id == X87_DENORMAL &&
+                                 !x87_aux_a.sig[52])
+                                    ? x87_to_m80(x87_aux_a)
+                                    : {x87_aux_a.sign, 79'h0};
             else
-                result_write_raw <= {x87_aux_a.sign,
+                stack_wb_raw <= {x87_aux_a.sign,
                                      fscale_scaled_exp[14:0],
                                      x87_aux_a.sig, 11'h0};
             result_write_pending <= 1'b1;
@@ -1618,7 +1846,7 @@ always_ff @(posedge clk) begin
                 v2_exec_pending <= 1'b1;
             end else begin
                 result_write_index <= st0_index;
-                result_write_raw <= x87_to_m80(x87_aux_a);
+                stack_wb_raw <= x87_to_m80(x87_aux_a);
                 result_write_pending <= 1'b1;
                 if (logexp_f2xm1_inexact)
                     status_flags[5] <= 1'b1;
@@ -1665,7 +1893,7 @@ always_ff @(posedge clk) begin
                     status_flags[9] <= fprem_quotient_bits[0]; // C1 = Q0
                     status_flags[8] <= fprem_quotient_bits[2]; // C0 = Q2
                     result_write_index <= st0_index;
-                    result_write_raw <= x87_to_m80(v2_exec_result);
+                    stack_wb_raw <= x87_to_m80(v2_exec_result);
                     result_write_pending <= 1'b1;
                     command_complete_pulse <= 1'b0;
                 end
@@ -1851,7 +2079,7 @@ always_ff @(posedge clk) begin
                 if (arith_write_result &&
                     (v2_exec_commit == X87_COMMIT_REPLACE_ST0)) begin
                     result_write_index <= arith_dest_index;
-                    result_write_raw <= x87_to_m80(math_result);
+                    stack_wb_raw <= x87_to_m80(math_result);
                     result_write_pending <= 1'b1;
                     command_complete_pulse <= 1'b0;
                 end
@@ -1863,20 +2091,37 @@ always_ff @(posedge clk) begin
         end
 
         if (core_cmd_valid && core_cmd_ready) begin
+            logic [2:0] fxch_st_idx;
+            fxch_st_idx = top + core_cmd_fop[2:0];
             last_fop <= core_cmd_fop;
-            command_fop <= core_cmd_fop;
-            command_pending <= 1'b1;
-            stack_addr_a <= top;
-            stack_addr_b <= ((fop_decode_key(core_cmd_fop) == 11'h530) ||
-                             (core_cmd_fop == 11'h1f1) ||   // FYL2X
-                             (core_cmd_fop == 11'h1f3) ||   // FPATAN
-                             (core_cmd_fop == 11'h1f5) ||   // FPREM1
-                             (core_cmd_fop == 11'h1f8) ||   // FPREM
-                             (core_cmd_fop == 11'h1f9) ||   // FYL2XP1
-                             (core_cmd_fop == 11'h1fd))     // FSCALE
-                          ? top + 3'd1 : top + core_cmd_fop[2:0];
-            if (core_cmd_direct)
-                direct_m32_pending <= 1'b0;
+            if ((core_cmd_fop[10:3] == 8'h39) && (rx_kind == RX_NONE) &&
+                !stack_empty(top) && !stack_empty(fxch_st_idx)) begin
+                // 1-cycle zero-RAM FXCH ST(i): rename phys_slot & swap tags immediately.
+                if (core_cmd_fop[2:0] != 3'd0) begin
+                    phys_slot[top]         <= phys_slot[fxch_st_idx];
+                    phys_slot[fxch_st_idx] <= phys_slot[top];
+                end
+                set_tag_a(top, tag_word[fxch_st_idx*2 +: 2]);
+                set_tag_b(fxch_st_idx, tag_word[top*2 +: 2]);
+                status_read_pending    <= 1'b0;
+                command_complete_pulse <= 1'b1;
+            end else begin
+                command_pending  <= 1'b1;
+                cmd_st_index_r   <= fxch_st_idx;
+                cmd_st0_empty_r  <= stack_empty(top);
+                cmd_sti_empty_r  <= stack_empty(fxch_st_idx);
+                cmd_st1_empty_r  <= stack_empty(top + 3'd1);
+                cmd_stm1_empty_r <= stack_empty(top - 3'd1);
+                stack_addr_a     <= top;
+                stack_addr_b <= ((fop_decode_key(core_cmd_fop) == 11'h530) ||
+                                 (core_cmd_fop == 11'h1f1) ||   // FYL2X
+                                 (core_cmd_fop == 11'h1f3) ||   // FPATAN
+                                 (core_cmd_fop == 11'h1f5) ||   // FPREM1
+                                 (core_cmd_fop == 11'h1f8) ||   // FPREM
+                                 (core_cmd_fop == 11'h1f9) ||   // FYL2XP1
+                                 (core_cmd_fop == 11'h1fd))     // FSCALE
+                              ? top + 3'd1 : fxch_st_idx;
+            end
         end
 
         if (word_in_valid && word_in_ready)
@@ -1905,6 +2150,8 @@ always_ff @(posedge clk) begin
                     control_word <= 16'h037f;
                     status_flags <= 16'h0000;
                     top <= 3'd0;
+                    for (int i = 0; i < 8; i++)
+                        phys_slot[i] <= 3'(i);
                     clear_stack();
                 end
                 X87_CMD_FNCLEX: begin
@@ -1912,7 +2159,7 @@ always_ff @(posedge clk) begin
                     status_flags[15] <= 1'b0;
                 end
                 X87_CMD_FCHS: begin
-                    if (stack_empty(st0_index)) begin
+                    if (cmd_st0_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
                             begin
@@ -1921,14 +2168,14 @@ always_ff @(posedge clk) begin
                             end
                     end else begin
                         result_write_index <= st0_index;
-                        result_write_raw <= {
+                        stack_wb_raw <= {
                             !stack_read_raw_a[79], stack_read_raw_a[78:0]};
                         result_write_pending <= 1'b1;
                         command_complete_pulse <= 1'b0;
                     end
                 end
                 X87_CMD_FABS: begin
-                    if (stack_empty(st0_index)) begin
+                    if (cmd_st0_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
                             begin
@@ -1937,15 +2184,15 @@ always_ff @(posedge clk) begin
                             end
                     end else begin
                         result_write_index <= st0_index;
-                        result_write_raw <= {1'b0, stack_read_raw_a[78:0]};
+                        stack_wb_raw <= {1'b0, stack_read_raw_a[78:0]};
                         result_write_pending <= 1'b1;
                         command_complete_pulse <= 1'b0;
                     end
                 end
                 X87_CMD_FXAM: begin
-                    status_flags[9] <= stack_empty(st0_index)
+                    status_flags[9] <= cmd_st0_empty_r
                                      ? 1'b0 : stack_read_data_a.sign;
-                    case (stack_empty(st0_index)
+                    case (cmd_st0_empty_r
                             ? X87_EMPTY : stack_read_data_a.class_id)
                         X87_NAN: begin
                             status_flags[14] <= 1'b0;
@@ -2006,7 +2253,7 @@ always_ff @(posedge clk) begin
                     endcase
                 end
                 X87_CMD_FSQRT: begin
-                    if (stack_empty(st0_index)) begin
+                    if (cmd_st0_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
                             schedule_result_indef(st0_index);
@@ -2030,14 +2277,14 @@ always_ff @(posedge clk) begin
                     fptan_sincos <= command_decode.argument[0];
                     x87_aux_b <= command_decode.argument[0]
                                ? x87_indefinite() : x87_one();
-                    if (stack_empty(st0_index)) begin
+                    if (cmd_st0_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
                             schedule_result_indef(st0_index);
                             fptan_push_after_result <= 1'b1;
                             command_complete_pulse <= 1'b0;
                         end
-                    end else if (!stack_empty(top - 3'd1)) begin
+                    end else if (!cmd_stm1_empty_r) begin
                         logic [2:0] new_top;
 
                         new_top = top - 3'd1;
@@ -2068,8 +2315,7 @@ always_ff @(posedge clk) begin
                     end
                 end
                 X87_CMD_FPATAN: begin
-                    if (stack_empty(st0_index) ||
-                        stack_empty(top + 3'd1)) begin
+                    if (cmd_st0_empty_r || cmd_st1_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
                             schedule_result_indef(top + 3'd1);
@@ -2094,8 +2340,7 @@ always_ff @(posedge clk) begin
                     end
                 end
                 X87_CMD_FYL2X: begin                   // FYL2X / FYL2XP1
-                    if (stack_empty(st0_index) ||
-                        stack_empty(top + 3'd1)) begin
+                    if (cmd_st0_empty_r || cmd_st1_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
                             write_stack_indef(top + 3'd1);
@@ -2133,7 +2378,7 @@ always_ff @(posedge clk) begin
                     end
                 end
                 X87_CMD_F2XM1: begin
-                    if (stack_empty(st0_index)) begin
+                    if (cmd_st0_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
                             write_stack_indef(st0_index);
@@ -2169,14 +2414,16 @@ always_ff @(posedge clk) begin
                     end
                 end
                 X87_CMD_FSCALE: begin
-                    if (stack_empty(st0_index) ||
-                        stack_empty(top + 3'd1)) begin
+                    if (cmd_st0_empty_r || cmd_st1_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
                             write_stack_indef(st0_index);
                     end else begin
                         x87_aux_a <= stack_read_data_a;
                         fscale_sign <= stack_read_data_b.sign;
+                        if ((stack_read_data_a.class_id == X87_DENORMAL) ||
+                            (stack_read_data_b.class_id == X87_DENORMAL))
+                            status_flags[1] <= 1'b1; // DE
                         if ((stack_read_data_a.class_id != X87_NORMAL) &&
                             (stack_read_data_a.class_id != X87_DENORMAL)) begin
                             fscale_delta <= 32'sd0;
@@ -2200,8 +2447,7 @@ always_ff @(posedge clk) begin
                     end
                 end
                 X87_CMD_FPREM: begin
-                    if (stack_empty(st0_index) ||
-                        stack_empty(top + 3'd1)) begin
+                    if (cmd_st0_empty_r || cmd_st1_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
                             write_stack_indef(st0_index);
@@ -2223,7 +2469,7 @@ always_ff @(posedge clk) begin
                     end
                 end
                 X87_CMD_TRIG: begin                    // FSIN / FCOS
-                    if (stack_empty(st0_index)) begin
+                    if (cmd_st0_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
                             schedule_result_indef(st0_index);
@@ -2246,7 +2492,7 @@ always_ff @(posedge clk) begin
                     end
                 end
                 X87_CMD_FRNDINT: begin
-                    if (stack_empty(st0_index)) begin
+                    if (cmd_st0_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
                             schedule_result_indef(st0_index);
@@ -2281,9 +2527,9 @@ always_ff @(posedge clk) begin
                     fx_convert = 1'b0;
                     fx_exp = x87_indefinite();
                     fx_sig = x87_indefinite();
-                    if (stack_empty(st0_index)) begin
+                    if (cmd_st0_empty_r) begin
                         raise_stack_fault(1'b0);
-                    end else if (!stack_empty(new_top)) begin
+                    end else if (!cmd_stm1_empty_r) begin
                         raise_stack_fault(1'b1);
                     end else begin
                         fx_write = 1'b1;
@@ -2359,9 +2605,8 @@ always_ff @(posedge clk) begin
                 X87_CMD_ARITH: begin
                     // Register arithmetic and comparisons use the synchronous
                     // stack outputs captured with this command.
-                    if (stack_empty(st0_index) ||
-                        (command_decode.needs_sti &&
-                         stack_empty(cmd_st_index))) begin
+                    if (cmd_st0_empty_r ||
+                        (command_decode.needs_sti && cmd_sti_empty_r)) begin
                         raise_stack_fault(1'b0);
                         if (command_decode.compare) begin
                             status_flags[14] <= 1'b1;
@@ -2406,7 +2651,7 @@ always_ff @(posedge clk) begin
 
                 // Register stack operations.
                 X87_CMD_FLD_ST: begin
-                    if (stack_empty(cmd_st_index)) begin
+                    if (cmd_sti_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0])
                             push_value(x87_indefinite());
@@ -2417,7 +2662,7 @@ always_ff @(posedge clk) begin
                     end
                 end
                 X87_CMD_FXCH: begin
-                    if (stack_empty(st0_index) || stack_empty(cmd_st_index)) begin
+                    if (cmd_st0_empty_r || cmd_sti_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
                             stack_addr_a <= st0_index;
@@ -2432,13 +2677,9 @@ always_ff @(posedge clk) begin
                             set_tag_b(cmd_st_index, 2'b10);
                         end
                     end else begin
-                        stack_addr_a <= st0_index;
-                        stack_write_data_a <= stack_read_raw_b;
-                        stack_write_a <= 1'b1;
                         if (cmd_st_index != st0_index) begin
-                            stack_addr_b <= cmd_st_index;
-                            stack_write_data_b <= stack_read_raw_a;
-                            stack_write_b <= 1'b1;
+                            phys_slot[st0_index]    <= phys_slot[cmd_st_index];
+                            phys_slot[cmd_st_index] <= phys_slot[st0_index];
                         end
                         set_tag_a(st0_index, tag_word[cmd_st_index*2 +: 2]);
                         set_tag_b(cmd_st_index, tag_word[st0_index*2 +: 2]);
@@ -2453,7 +2694,7 @@ always_ff @(posedge clk) begin
                 end
                 // FST ST(i) (argument 1) does not pop.
                 X87_CMD_FSTP_ST: begin
-                    if (stack_empty(st0_index)) begin
+                    if (cmd_st0_empty_r) begin
                         raise_stack_fault(1'b0);
                         if (control_word[0]) begin
                             write_stack_indef(cmd_st_index);
@@ -2504,9 +2745,13 @@ always_ff @(posedge clk) begin
                 RX_M32: begin
                     if (rx_byte_count_next >= 4'd4) begin
                         if (m32_is_normal(rx_payload_next[31:0])) begin
-                            push_pending_raw <= normal_m32_to_m80(
+                            stack_wb_raw <= normal_m32_to_m80(
                                 rx_payload_next[31:0]);
                             push_pending_tag <= 2'b00;
+                            push_pending <= 1'b1;
+                        end else if (rx_payload_next[30:0] == 31'h0) begin
+                            stack_wb_raw <= {rx_payload_next[31], 79'h0};
+                            push_pending_tag <= 2'b01;
                             push_pending <= 1'b1;
                         end else begin
                             v2_exec_op <= X87_CONVERT_FLD_M32;
@@ -2521,11 +2766,27 @@ always_ff @(posedge clk) begin
                 end
                 RX_M64: begin
                     if (rx_byte_count_next >= 4'd8) begin
-                        v2_exec_op <= X87_CONVERT_FLD_M64;
-                        v2_exec_owner <= EXEC_LOAD;
-                        v2_exec_size <= 2'd0;
-                        v2_exec_transfer <= rx_payload_next[63:0];
-                        v2_exec_pending <= 1'b1;
+                        if ((rx_payload_next[62:52] != 11'h000) &&
+                            (rx_payload_next[62:52] != 11'h7ff)) begin
+                            stack_wb_raw <= {
+                                rx_payload_next[63],
+                                ({4'h0, rx_payload_next[62:52]} + 15'd15360),
+                                1'b1,
+                                rx_payload_next[51:0],
+                                11'h0};
+                            push_pending_tag <= 2'b00;
+                            push_pending <= 1'b1;
+                        end else if (rx_payload_next[62:0] == 63'h0) begin
+                            stack_wb_raw <= {rx_payload_next[63], 79'h0};
+                            push_pending_tag <= 2'b01;
+                            push_pending <= 1'b1;
+                        end else begin
+                            v2_exec_op <= X87_CONVERT_FLD_M64;
+                            v2_exec_owner <= EXEC_LOAD;
+                            v2_exec_size <= 2'd0;
+                            v2_exec_transfer <= rx_payload_next[63:0];
+                            v2_exec_pending <= 1'b1;
+                        end
                         rx_kind <= RX_NONE;
                     end
                 end
@@ -2540,7 +2801,7 @@ always_ff @(posedge clk) begin
                 end
                 RX_M80: begin
                     if (rx_byte_count_next >= 4'd10) begin
-                        push_pending_raw <= rx_payload_next;
+                        stack_wb_raw <= rx_payload_next;
                         push_pending_tag <= stack_tag_from_m80(rx_payload_next);
                         push_pending <= 1'b1;
                         rx_kind <= RX_NONE;
@@ -2548,21 +2809,33 @@ always_ff @(posedge clk) begin
                 end
                 RX_I16: begin
                     if (rx_byte_count_next >= 4'd2) begin
-                        v2_exec_op <= X87_CONVERT_FILD;
-                        v2_exec_owner <= EXEC_LOAD;
-                        v2_exec_size <= 2'd0;
-                        v2_exec_transfer <= {48'h0, rx_payload_next[15:0]};
-                        v2_exec_pending <= 1'b1;
+                        logic [31:0] i16_sext;
+                        i16_sext = {{16{rx_payload_next[15]}}, rx_payload_next[15:0]};
+                        if (rx_payload_next[15:0] == 16'h0) begin
+                            stack_wb_raw <= 80'h0;
+                            push_pending_tag <= 2'b01;
+                            push_pending <= 1'b1;
+                        end else begin
+                            fild_fast_sign <= i16_sext[31];
+                            fild_fast_mag  <= i16_sext[31] ? (~i16_sext + 32'd1) : i16_sext;
+                            fild_fast_pending <= 1'b1;
+                        end
                         rx_kind <= RX_NONE;
                     end
                 end
                 RX_I32: begin
                     if (rx_byte_count_next >= 4'd4) begin
-                        v2_exec_op <= X87_CONVERT_FILD;
-                        v2_exec_owner <= EXEC_LOAD;
-                        v2_exec_size <= 2'd1;
-                        v2_exec_transfer <= {32'h0, rx_payload_next[31:0]};
-                        v2_exec_pending <= 1'b1;
+                        if (rx_payload_next[31:0] == 32'h0) begin
+                            stack_wb_raw <= 80'h0;
+                            push_pending_tag <= 2'b01;
+                            push_pending <= 1'b1;
+                        end else begin
+                            fild_fast_sign <= rx_payload_next[31];
+                            fild_fast_mag  <= rx_payload_next[31]
+                                            ? (~rx_payload_next[31:0] + 32'd1)
+                                            : rx_payload_next[31:0];
+                            fild_fast_pending <= 1'b1;
+                        end
                         rx_kind <= RX_NONE;
                     end
                 end
@@ -2694,6 +2967,8 @@ always_ff @(posedge clk) begin
                 control_word <= 16'h037f;
                 status_flags <= 16'h0000;
                 top <= 3'd0;
+                for (int i = 0; i < 8; i++)
+                    phys_slot[i] <= 3'(i);
                 clear_stack();
             end
             tx_kind <= TX_NONE;
@@ -2731,8 +3006,10 @@ task cosim_load_x87(input int cw, input int sw, input int tw, input int row,
         status_flags = sw[15:0];
         top = sw[13:11];
         tag_word = tw[15:0];
+        for (int i = 0; i < 8; i++)
+            phys_slot[i] = 3'(i);
     end else begin
-        stack_mem.mem[row[2:0]] = {se[15:0], hi, lo};
+        stack_mem.mem[phys_slot[row[2:0]]] = {se[15:0], hi, lo};
     end
 endtask
 
@@ -2744,7 +3021,7 @@ function int cosim_x87_word(input int idx);
     if (idx == 0) return int'(control_word);
     if (idx == 1) return int'(status_word);
     if (idx == 2) return int'(architectural_tag_word());
-    r = stack_mem.mem[3'((idx - 3) / 3)];
+    r = stack_mem.mem[phys_slot[3'((idx - 3) / 3)]];
     case ((idx - 3) % 3)
         0: return int'(r[31:0]);
         1: return int'(r[63:32]);

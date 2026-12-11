@@ -124,10 +124,13 @@ wire icache_mem_ready;
 wire icache_mem_resp_valid;
 wire icache_mem_valid;
 wire normal_cache_req;
+wire cache_stores_drained;
+wire dcache_write_inflight;
 wire dcache_read_pending;
 wire direct_rd_pending;
 wire ext_valid_r;
 wire icache_read_pending;
+assign dcache_stores_drained = cache_stores_drained && !dcache_write_inflight;
 cache_unit #(.PROTECT_UMA_ROM(PROTECT_UMA_ROM), .ENABLE_SHARED_MAILBOX(ENABLE_SHARED_MAILBOX), .DCACHE_SET_BITS(DCACHE_SET_BITS), .DCACHE_LINE_WRAP(DCACHE_LINE_WRAP), .ICACHE_SET_BITS(ICACHE_SET_BITS), .ENABLE_DEVICE_MMIO(ENABLE_DEVICE_MMIO), .DEVICE_MMIO_MASK(DEVICE_MMIO_MASK)) cache_unit_inst (
     // Clock, reset and board configuration
     .clk(clk),
@@ -181,7 +184,7 @@ cache_unit #(.PROTECT_UMA_ROM(PROTECT_UMA_ROM), .ENABLE_SHARED_MAILBOX(ENABLE_SH
     .dcache_cpu_wr_ready(dcache_cpu_wr_ready),
     .dcache_cpu_resp_valid(dcache_cpu_resp_valid),
     .dcache_cpu_dout(dcache_cpu_dout),
-    .dcache_stores_drained(dcache_stores_drained),
+    .dcache_stores_drained(cache_stores_drained),
     // Bus interface unit: line fills and write-buffer drain (KBA/KBWR/KBRD)
     .dcache_mem_valid(dcache_mem_valid),
     .dcache_mem_addr(dcache_mem_addr),
@@ -263,6 +266,7 @@ bus_unit #(.ENABLE_X87(ENABLE_X87)) bus_unit_inst (
     .icache_mem_resp_valid(icache_mem_resp_valid),
     .icache_mem_line_resp_valid(icache_mem_line_resp_valid),
     .ext_valid_r(ext_valid_r),
+    .dcache_write_inflight(dcache_write_inflight),
     .direct_rd_pending(direct_rd_pending),
     .dcache_read_pending(dcache_read_pending),
     .icache_read_pending(icache_read_pending),
