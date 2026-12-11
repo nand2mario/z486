@@ -165,10 +165,17 @@
 @inst imul_gv_ev_sib_mem op=6B modrm=mem imm=s8
     [SIDE] @REG := IMUL.OPSZ([EA], M_IMM, F_MUL, IMM=1)
 
-@inst mul_ev_reg  op=F7/4 modrm=reg -> ms_mul_ev_reg
-@inst mul_ev_mem  op=F7/4 modrm=mem -> ms_mul_ev_mem
-@inst imul_ev_reg op=F7/5 modrm=reg -> ms_imul_ev_reg
-@inst imul_ev_mem op=F7/5 modrm=mem -> ms_imul_ev_mem
+@inst mul_ev_reg  op=F7/4 modrm=reg
+    [SIDE] EAX := MUL.OPSZ(EAX, @RM, F_MUL)
+
+@inst mul_ev_mem  op=F7/4 modrm=mem
+    [SIDE] EAX := MUL.OPSZ(EAX, [EA], F_MUL)
+
+@inst imul_ev_reg op=F7/5 modrm=reg
+    [SIDE] EAX := IMUL.OPSZ(EAX, @RM, F_MUL)
+
+@inst imul_ev_mem op=F7/5 modrm=mem
+    [SIDE] EAX := IMUL.OPSZ(EAX, [EA], F_MUL)
 @inst div_ev_reg  op=F7/6 modrm=reg -> ms_div_ev_reg
 @inst div_ev_mem  op=F7/6 modrm=mem -> ms_div_ev_mem
 @inst idiv_ev_reg op=F7/7 modrm=reg -> ms_idiv_ev_reg
@@ -190,22 +197,6 @@ ms_btr_mem:
 ms_btc_mem:
     TMPA := BT_EA.OPSZ(@REG)
     [EOM] [TMPA] := BTC.OPSZ([TMPA], @REG, F_BIT)
-
-ms_mul_ev_reg:
-    [SIDE] EAX := MUL.OPSZ(EAX, @RM, F_MUL)
-    [EOM] EDX := MOV.OPSZ(T0)
-
-ms_mul_ev_mem:
-    [SIDE] EAX := MUL.OPSZ(EAX, [EA], F_MUL)
-    [EOM] EDX := MOV.OPSZ(T0)
-
-ms_imul_ev_reg:
-    [SIDE] EAX := IMUL.OPSZ(EAX, @RM, F_MUL)
-    [EOM] EDX := MOV.OPSZ(T0)
-
-ms_imul_ev_mem:
-    [SIDE] EAX := IMUL.OPSZ(EAX, [EA], F_MUL)
-    [EOM] EDX := MOV.OPSZ(T0)
 
 ms_div_ev_reg:
     T1 := MOV.OPSZ(@RM)

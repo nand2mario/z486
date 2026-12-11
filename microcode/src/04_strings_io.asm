@@ -152,28 +152,32 @@ ms_rep_yield_irq:
     [EOM] JMP_NEAR_ABS.32(M_MACRO_IP)
 
 ms_rep_movs:
-    U_JCC.ECX_Z(ms_rep_done)
+    U_JCC.ECX_NZ(ms_rep_movs_loop)
+    [EOM] NOP()
 ms_rep_movs_loop:
     MOV.MAR([ESI], SEC_ST_EDI) -> JCC.REP_CONT(ms_rep_movs_loop)
     U_JCC.ECX_Z(ms_rep_done)
     .goto ms_rep_yield_irq
 
 ms_rep_stos:
-    U_JCC.ECX_Z(ms_rep_done)
+    U_JCC.ECX_NZ(ms_rep_stos_loop)
+    [EOM] NOP()
 ms_rep_stos_loop:
     [ES:EDI] := MOV.MAR(EAX, SEC_DEC_ECX) -> JCC.REP_CONT(ms_rep_stos_loop)
     U_JCC.ECX_Z(ms_rep_done)
     .goto ms_rep_yield_irq
 
 ms_rep_lods:
-    U_JCC.ECX_Z(ms_rep_done)
+    U_JCC.ECX_NZ(ms_rep_lods_loop)
+    [EOM] NOP()
 ms_rep_lods_loop:
     EAX := MOV.MAR([ESI], SEC_DEC_ECX) -> JCC.REP_CONT(ms_rep_lods_loop)
     U_JCC.ECX_Z(ms_rep_done)
     .goto ms_rep_yield_irq
 
 ms_rep_cmps:
-    U_JCC.ECX_Z(ms_rep_done)
+    U_JCC.ECX_NZ(ms_rep_cmps_loop)
+    [EOM] NOP()
 ms_rep_cmps_loop:
     TMPA := MOV.ASZ(ESI)
     T0 := MOV.MAR([TMPA])
@@ -183,7 +187,8 @@ ms_rep_cmps_loop:
     .goto ms_rep_cmps_loop
 
 ms_rep_scas:
-    U_JCC.ECX_Z(ms_rep_done)
+    U_JCC.ECX_NZ(ms_rep_scas_loop)
+    [EOM] NOP()
 ms_rep_scas_loop:
     CMP.MAR(EAX, [ES:EDI], F_ARITH, SEC_DEC_ECX) -> JCC.REP_STOP(ms_rep_done)
     U_JCC.IRQ_PEND(ms_rep_yield_irq)

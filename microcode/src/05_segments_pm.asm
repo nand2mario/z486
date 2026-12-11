@@ -152,15 +152,15 @@ ms_lfp_rm:
     TMPA := EA_CALC.ASZ()
     T0 := MOV.OPSZ([TMPA], SEC_TMPA_STEP)
     TMP_SEL := MOV.16([TMPA])
-    @SREG := SEG_LOAD_RM.16(TMP_SEL)
-    [EOM] @REG := MOV.OPSZ(T0)
+    @REG := MOV.OPSZ(T0)
+    [EOM] @SREG := SEG_LOAD_RM.16(TMP_SEL)
 
 ms_lss_rm:
     TMPA := EA_CALC.ASZ()
     T0 := MOV.OPSZ([TMPA], SEC_TMPA_STEP)
     TMP_SEL := MOV.16([TMPA])
-    SS := SEG_LOAD_RM.16(TMP_SEL)
-    [EOM] @REG := MOV.OPSZ(T0)
+    @REG := MOV.OPSZ(T0)
+    [EOM] SS := SEG_LOAD_RM.16(TMP_SEL)
 
 ms_lfp_pm:
     TMPA := EA_CALC.ASZ()

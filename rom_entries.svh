@@ -2,15 +2,15 @@
 `ifndef Z486_ROM_ENTRIES_SVH
 `define Z486_ROM_ENTRIES_SVH
 
-localparam logic [10:0] ENTRY_EXC_DISPATCH = 11'd330;
-localparam logic [10:0] ENTRY_IRQ_DISPATCH = 11'd331;
-localparam logic [10:0] ENTRY_REP_CMPS = 11'd135;
-localparam logic [10:0] ENTRY_REP_INS = 11'd146;
-localparam logic [10:0] ENTRY_REP_LODS = 11'd131;
-localparam logic [10:0] ENTRY_REP_MOVS = 11'd123;
-localparam logic [10:0] ENTRY_REP_OUTS = 11'd156;
-localparam logic [10:0] ENTRY_REP_SCAS = 11'd142;
-localparam logic [10:0] ENTRY_REP_STOS = 11'd127;
-localparam logic [10:0] ENTRY_RESET = 11'd321;
+localparam logic [10:0] ENTRY_EXC_DISPATCH = 11'd327;
+localparam logic [10:0] ENTRY_IRQ_DISPATCH = 11'd328;
+localparam logic [10:0] ENTRY_REP_CMPS = 11'd130;
+localparam logic [10:0] ENTRY_REP_INS = 11'd143;
+localparam logic [10:0] ENTRY_REP_LODS = 11'd125;
+localparam logic [10:0] ENTRY_REP_MOVS = 11'd115;
+localparam logic [10:0] ENTRY_REP_OUTS = 11'd153;
+localparam logic [10:0] ENTRY_REP_SCAS = 11'd138;
+localparam logic [10:0] ENTRY_REP_STOS = 11'd120;
+localparam logic [10:0] ENTRY_RESET = 11'd318;
 
 `endif // Z486_ROM_ENTRIES_SVH

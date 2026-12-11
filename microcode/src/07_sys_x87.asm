@@ -106,36 +106,41 @@
 ms_x87_m64:
     SYS_OP(SYS_WAIT_FPU)
     TMPA := EA_CALC.ASZ()
-    T0 := MOV.32([TMPA])
-    TMPA := ADD.ASZ(TMPA, #4)
+    T0 := MOV.32([TMPA], SEC_TMPA_STEP)
     T1 := MOV.32([TMPA])
     [X87, EOM] X87_DISPATCH(T0, T1, X87_CMD)
 
 ms_x87_m80:
     SYS_OP(SYS_WAIT_FPU)
     TMPA := EA_CALC.ASZ()
-    T0 := MOV.32([TMPA])
-    TMPA := ADD.ASZ(TMPA, #4)
-    T1 := MOV.32([TMPA])
-    TMPA := ADD.ASZ(TMPA, #4)
+    T0 := MOV.32([TMPA], SEC_TMPA_STEP)
+    T1 := MOV.32([TMPA], SEC_TMPA_STEP)
     T2 := MOV.16([TMPA])
     [X87, EOM] X87_DISPATCH(T0, T1, X87_CMD)
 
 ms_x87_st16:
-    [X87] X87_DISPATCH(X87_PREP_STORE) -> JCC.T0_Z(ms_x87_abort_st)
+    [X87] X87_DISPATCH(X87_PREP_STORE) -> JCC.T0_NZ(ms_x87_st16_go)
+    [EOM] NOP()
+ms_x87_st16_go:
     [EOM] [EA] := MOV.16(T1)
 
 ms_x87_stp16:
-    [X87] X87_DISPATCH(X87_PREP_STORE) -> JCC.T0_Z(ms_x87_abort_st)
+    [X87] X87_DISPATCH(X87_PREP_STORE) -> JCC.T0_NZ(ms_x87_stp16_go)
+    [EOM] NOP()
+ms_x87_stp16_go:
     [EA] := MOV.16(T1)
     [X87, EOM] X87_DISPATCH(X87_COMMIT_POP)
 
 ms_x87_st32:
-    [X87] X87_DISPATCH(X87_PREP_STORE) -> JCC.T0_Z(ms_x87_abort_st)
+    [X87] X87_DISPATCH(X87_PREP_STORE) -> JCC.T0_NZ(ms_x87_st32_go)
+    [EOM] NOP()
+ms_x87_st32_go:
     [EOM] [EA] := MOV.32(T1)
 
 ms_x87_stp32:
-    [X87] X87_DISPATCH(X87_PREP_STORE) -> JCC.T0_Z(ms_x87_abort_st)
+    [X87] X87_DISPATCH(X87_PREP_STORE) -> JCC.T0_NZ(ms_x87_stp32_go)
+    [EOM] NOP()
+ms_x87_stp32_go:
     [EA] := MOV.32(T1)
     [X87, EOM] X87_DISPATCH(X87_COMMIT_POP)
 
@@ -145,8 +150,7 @@ ms_x87_st64:
     TMPA := ADD.ASZ(TMPA, #7)
     PROBE_W.8([TMPA])
     TMPA := EA_CALC.ASZ()
-    [TMPA] := MOV.32(T1)
-    TMPA := ADD.ASZ(TMPA, #4)
+    [TMPA] := MOV.32(T1, SEC_TMPA_STEP)
     [EOM] [TMPA] := MOV.32(T2)
 
 ms_x87_stp64:
@@ -155,8 +159,7 @@ ms_x87_stp64:
     TMPA := ADD.ASZ(TMPA, #7)
     PROBE_W.8([TMPA])
     TMPA := EA_CALC.ASZ()
-    [TMPA] := MOV.32(T1)
-    TMPA := ADD.ASZ(TMPA, #4)
+    [TMPA] := MOV.32(T1, SEC_TMPA_STEP)
     [TMPA] := MOV.32(T2)
     [X87, EOM] X87_DISPATCH(X87_COMMIT_POP)
 
@@ -166,10 +169,8 @@ ms_x87_stp80:
     TMPA := ADD.ASZ(TMPA, #9)
     PROBE_W.8([TMPA])
     TMPA := EA_CALC.ASZ()
-    [TMPA] := MOV.32(T1)
-    TMPA := ADD.ASZ(TMPA, #4)
-    [TMPA] := MOV.32(T2)
-    TMPA := ADD.ASZ(TMPA, #4)
+    [TMPA] := MOV.32(T1, SEC_TMPA_STEP)
+    [TMPA] := MOV.32(T2, SEC_TMPA_STEP)
     [TMPA] := MOV.16(T3)
     [X87, EOM] X87_DISPATCH(X87_COMMIT_POP)
 
