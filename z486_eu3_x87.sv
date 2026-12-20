@@ -246,7 +246,8 @@ module z486_eu3_x87 #(
         XS_ENV_LD_MEM   = 5'd17,
         XS_ENV_LD_MEM_W = 5'd18,
         XS_ENV_LD_FIFO  = 5'd19,
-        XS_ENV_WAIT_END = 5'd20
+        XS_ENV_WAIT_END = 5'd20,
+        XS_ENV_PROBE_2  = 5'd21
     } xstate_t;
 
     xstate_t     xstate;
@@ -263,6 +264,7 @@ module z486_eu3_x87 #(
     logic [3:0]  last_be_lat;
     logic [4:0]  env_idx_r;
     logic        env_full_r;
+    logic        env_probe_first_r;  // the probe of the image's first byte is under way
     logic [31:0] env_word_lat;
     wire  [14:0] sub_r = {11'd0, sub4_r};
     assign res_out = {16'd0, res16_r};
@@ -507,6 +509,7 @@ module z486_eu3_x87 #(
             last_be_lat        <= 4'hF;
             env_idx_r          <= 5'd0;
             env_full_r         <= 1'b0;
+            env_probe_first_r  <= 1'b0;
             env_word_lat       <= 32'd0;
         end else begin
             done            <= 1'b0;
@@ -688,6 +691,7 @@ module z486_eu3_x87 #(
                         end
                     end else if (sub_r == X87_ENV_SAVE || sub_r == X87_ENV_LOAD) begin
                         env_full_r   <= (esc_op == 3'd5);
+                        env_probe_first_r <= 1'b0;
                         env_idx_r    <= 5'd0;
                         xmem_req     <= 1'b1;
                         xmem_wr      <= 1'b0;
@@ -743,8 +747,7 @@ module z486_eu3_x87 #(
                         xmem_req     <= 1'b0;
                         xmem_probe_w <= 1'b0;
                         if (xmem_fault) begin
-                            done   <= 1'b1;
-                            xstate <= XS_IDLE;
+                            xstate <= XS_IDLE;      // z486.sv takes the fault (EX_X87_WAIT)
                         end else begin
                             suppress_store_pop <= 1'b1;
                             xstate             <= XS_PREP_CMD;
@@ -791,17 +794,30 @@ module z486_eu3_x87 #(
                 end
 
                 // --- X87_ENV_SAVE & X87_ENV_LOAD ---
+                // The image may span two pages: probe its last byte, then its first one, before the command.
                 XS_ENV_PROBE_W: begin
                     if (xmem_done) begin
                         xmem_req     <= 1'b0;
                         xmem_probe_w <= 1'b0;
                         if (xmem_fault) begin
-                            done   <= 1'b1;
-                            xstate <= XS_IDLE;
+                            xstate <= XS_IDLE;      // z486.sv takes the fault (EX_X87_WAIT)
+                        end else if (!env_probe_first_r) begin
+                            env_probe_first_r <= 1'b1;
+                            xstate            <= XS_ENV_PROBE_2;
                         end else begin
                             xstate <= XS_ENV_CMD;
                         end
                     end
+                end
+
+                XS_ENV_PROBE_2: begin
+                    xmem_req     <= 1'b1;
+                    xmem_wr      <= 1'b0;
+                    xmem_probe_w <= (sub_r == X87_ENV_SAVE);
+                    xmem_seg     <= seg_lat;
+                    xmem_off     <= xmem_env_off_c;
+                    xmem_bytes   <= 4'd1;
+                    xstate       <= XS_ENV_PROBE_W;
                 end
 
                 XS_ENV_CMD: begin
