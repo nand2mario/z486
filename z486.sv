@@ -5172,7 +5172,12 @@ module z486
                 end
 
                 EX_X87_WAIT: begin
-                    if (x87_done) begin
+                    if (mmu_auth_done && mmu_auth_fault) begin
+                        // Fault on the x87's own memory port (store probe, environment save or load): nothing has
+                        // been written and the x87 state is unchanged, so the instruction can be restarted.
+                        load_ag_to_m = 1'b0;
+                        start_fault_task(mmu_auth_fvec, mmu_auth_fherr, mmu_auth_ferr);
+                    end else if (x87_done) begin
                         if (x87_irq_abort) begin
                             EIP            <= macro_eip;
                             ex_flush_v_r   <= 1'b1;
