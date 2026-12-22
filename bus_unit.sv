@@ -47,6 +47,7 @@ module bus_unit
     input  logic dcache_cpu_resp_valid,
     input  logic [31:0] dcache_cpu_dout,
     input  logic dcache_stores_drained,
+    input  logic dcache_vga_stores_drained,
 
     // Cache unit: line fills and write-buffer drain
     input  logic dcache_mem_valid,
@@ -120,7 +121,8 @@ wire io_no_dma_port = dcache_req_is_io && (
     (dcache_req_phys_addr[15:2] == 14'h007C) ||
     (dcache_req_phys_addr[15:2] == 14'h005C)
 );
-wire direct_req_ordered = dcache_req_is_vga_mem || io_no_dma_port || dcache_stores_drained;
+wire direct_req_ordered = (dcache_vga_stores_drained && (dcache_req_is_vga_mem || io_no_dma_port)) ||
+                          dcache_stores_drained;
 wire ext_direct_req = dcache_direct_req && direct_req_ordered &&
                       !direct_rd_pending &&
                       !dcache_read_pending && !icache_read_pending;
@@ -155,8 +157,11 @@ wire dcache_wr_accept    = bus_can_pipe_dcache && ext_dcache_req && dcache_mem_w
 wire ext_direct_accept   = ext_valid_r && ready && (ext_src_r == EXT_SRC_DIRECT);
 wire ext_dcache_rd_accept= ext_valid_r && ready && (ext_src_r == EXT_SRC_DCACHE) && !ext_write_r;
 wire ext_icache_accept   = ext_valid_r && ready && (ext_src_r == EXT_SRC_ICACHE);
+// Only IO/INTA can assert resp_valid on the accept cycle; memory reads always complete via direct_rd_pending
+// (severs main_memory cpu_ready from direct_rd_resp_now -> z486_mmu_arb|auth_done!).
 wire direct_rd_resp_now = resp_valid &&
-                          (direct_rd_pending || (ext_direct_accept && !ext_write_r));
+                          (direct_rd_pending ||
+                           (ext_valid_r && (ext_io_r || ext_inta_r) && (ext_src_r == EXT_SRC_DIRECT) && !ext_write_r));
 
 // The L1 takes a write in more cycles than a read (behind another store's
 // lookup), so each request type sees its own registered ready.

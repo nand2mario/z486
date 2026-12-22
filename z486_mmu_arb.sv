@@ -1,5 +1,5 @@
 //
-// z486 Unified Segment Check, 2-Cycle VIPT Finalizer, TLB/Page-Walker & Multi-Dword/IO/INTA Arbitrator
+// z486x Unified Segment Check, 2-Cycle VIPT Finalizer, TLB/Page-Walker & Multi-Dword/IO/INTA Arbitrator
 // Strictly honors the AGENTS.md 2-cycle VIPT lookup (D2) / finalize (EX1) boundary.
 //
 `include "z486_platform.svh"
@@ -57,6 +57,7 @@ module z486_mmu_arb (
     input  logic              rep_vipt_pfn_valid,
     input  logic [19:0]       rep_vipt_pfn,
     output logic              ex_vipt_hit,
+    output logic              ex_vipt_split_lo_hit,
     output logic              vipt_probe_match_out,
     output logic              vipt_probe_w_ok_out,
     output logic              vipt_rd_tlb_ok_out,
@@ -143,6 +144,7 @@ module z486_mmu_arb (
     input  logic              dcache_vipt_probe_accepted,
     output logic              dcache_vipt_resolve_valid,
     output logic [31:0]       dcache_vipt_resolve_phys_addr_raw,
+    output logic  [2:0]       dcache_vipt_resolve_bytes,
     input  logic              dcache_vipt_resolve_hit,
     input  logic [31:0]       dcache_vipt_resolve_data,
 
@@ -235,58 +237,14 @@ module z486_mmu_arb (
     wire efl_ac_in = cr0[19];
 
     // -------------------------------------------------------------------------
-    // Compact Interval Data Watchpoint Matcher (28-bit equality + 5-bit range!)
+    // Serialized 1-DR/cycle Interval Data Watchpoint Matcher (only runs in
+    // MS_DBG_CHK when dr7_any_data_r==1 -> 1 comparator instead of 8!)
     // -------------------------------------------------------------------------
-    function automatic logic [3:0] calc_dbg_data_hits(
-        input logic [31:0] lin,
-        input logic [3:0]  bytes,
-        input logic        is_wr,
-        input logic [31:0] r0, input logic [31:0] r1,
-        input logic [31:0] r2, input logic [31:0] r3,
-        input logic [31:0] r7
-    );
-        logic [3:0]  m;
-        logic [31:0] dr_arr [0:3];
-        logic [27:0] lin_hi28, lin_hi28_p1;
-        logic        lin_no_wrap;
-        logic [4:0]  acc_lo5, acc_hi5;
-        begin
-            m = 4'd0;
-            dr_arr[0] = r0; dr_arr[1] = r1; dr_arr[2] = r2; dr_arr[3] = r3;
-            lin_hi28    = lin[31:4];
-            lin_hi28_p1 = lin[31:4] + 28'd1;
-            lin_no_wrap = (lin[31:4] != 28'hFFF_FFFF);
-            acc_lo5     = {1'b0, lin[3:0]};
-            acc_hi5     = {1'b0, lin[3:0]} + {1'b0, (bytes == 4'd0) ? 4'd0 : (bytes - 4'd1)};
-            if (r7 != 32'd0) begin
-                for (int n = 0; n < 4; n++) begin
-                    logic [1:0] rw, dlen, lo2, sz_m1;
-                    logic [3:0] wp_lo4, wp_hi4;
-                    logic       hi_eq0, hi_eq1;
-                    rw     = r7[(16 + 4*n) +: 2];
-                    dlen   = r7[(18 + 4*n) +: 2];
-                    lo2    = (dlen == 2'd0) ? dr_arr[n][1:0] :
-                             (dlen == 2'd1) ? {dr_arr[n][1], 1'b0} : 2'b00;
-                    sz_m1  = (dlen == 2'd0) ? 2'd0 : (dlen == 2'd1) ? 2'd1 : 2'd3;
-                    wp_lo4 = {dr_arr[n][3:2], lo2};
-                    wp_hi4 = {dr_arr[n][3:2], lo2 | sz_m1};
-                    hi_eq0 = (dr_arr[n][31:4] == lin_hi28);
-                    hi_eq1 = lin_no_wrap && acc_hi5[4] && (dr_arr[n][31:4] == lin_hi28_p1);
-                    if ((rw == 2'd3) || (rw == 2'd1 && is_wr)) begin
-                        if ((hi_eq0 && (acc_lo5 <= {1'b0, wp_hi4}) && (acc_hi5 >= {1'b0, wp_lo4})) ||
-                            (hi_eq1 && (acc_hi5[3:0] >= wp_lo4)))
-                            m[n] = 1'b1;
-                    end
-                end
-            end
-            calc_dbg_data_hits = m;
-        end
-    endfunction
-
     wire [3:0] dr7_en_mask = { |dr7[7:6], |dr7[5:4], |dr7[3:2], |dr7[1:0] };
     logic [3:0] dbg_match_r;
     logic       dbg_trap_r;
     logic       dr7_any_data_r;
+    logic [1:0] dbg_idx_r;
 
     // -------------------------------------------------------------------------
     // Authoritative 32-entry 4-way TLB + 256-entry VIPT Sidecar TLB + Page Walker
@@ -450,20 +408,19 @@ module z486_mmu_arb (
         MS_WALK_P1     = 4'd4,
         MS_CHUNK_REQ   = 4'd5,
         MS_CHUNK_WAIT  = 4'd6,
-        MS_IO_REQ      = 4'd7,
-        MS_IO_WAIT     = 4'd8,
-        MS_INTA_1      = 4'd9,
-        MS_INTA_2      = 4'd10,
-        MS_IC_CHK      = 4'd11,
-        MS_IC_WALK     = 4'd12,
-        MS_IC_REQ      = 4'd13,
-        MS_IC_WAIT     = 4'd14
+        MS_DBG_CHK     = 4'd7,
+        MS_INTA_1      = 4'd8,
+        MS_INTA_2      = 4'd9,
+        MS_IC_CHK      = 4'd10,
+        MS_IC_WALK     = 4'd11,
+        MS_IC_REQ      = 4'd12,
+        MS_IC_WAIT     = 4'd13
     } mstate_t;
 
     mstate_t mstate;
 
-    // Dedicated VIPT vs Authoritative Segment Checkers (eliminates MS_CHK_P0 -> VIPT -> can_accept_d2 cone!)
-    // VIPT data accesses only index ES..GS (0..5), decoupling TR(6)/LDTR(7) from VIPT segment check!
+    // Dedicated parallel Segment Checkers for VIPT (pure-FF fast path) and Authoritative MMU
+    // (eliminates 147-fanout seg_use_auth 2:1 mux cone that sat on the -5.52 ns critical path!)
     logic        vipt_seg_fault, vipt_seg_herr;
     logic [7:0]  vipt_seg_vec;
     logic [15:0] vipt_seg_err;
@@ -479,15 +436,15 @@ module z486_mmu_arb (
     always_comb begin
         check_segment_access(
             ex_vipt_seg_linear, ex_vipt_seg,
-            ex_vipt_ssel_hi_in, ex_vipt_sflags_in, ex_vipt_slim_raw_in, ex_vipt_end_off_in, ex_vipt_lin[1:0],
-            ex_vipt_off, ex_vipt_bytes, ex_vipt_need_w, ex_vipt_supervisor,
+            ex_vipt_ssel_hi_in, ex_vipt_sflags_in, ex_vipt_slim_raw_in, ex_vipt_end_off_in,
+            ex_vipt_lin[1:0], ex_vipt_off, ex_vipt_bytes, ex_vipt_need_w, ex_vipt_supervisor,
             pe, pe && vm, cpl, cr0_am, efl_ac_in,
             vipt_seg_fault, vipt_seg_vec, vipt_seg_herr, vipt_seg_err
         );
         check_segment_access(
             aseg_lin_r, aseg_r,
-            assel_hi_r, asflags_r, aslim_raw_r, aend_off_r, alin_r[1:0],
-            aoff_r, abytes_r, (akind_r == AUTH_WR || akind_r == AUTH_PROBE_W), asup_r,
+            assel_hi_r, asflags_r, aslim_raw_r, aend_off_r,
+            alin_r[1:0], aoff_r, abytes_r, (akind_r == AUTH_WR || akind_r == AUTH_PROBE_W), asup_r,
             pe, pe && vm, cpl, cr0_am, efl_ac_in,
             auth_seg_fault, auth_seg_vec, auth_seg_herr, auth_seg_err
         );
@@ -521,20 +478,22 @@ module z486_mmu_arb (
 
     // VIPT load resolve uses registered M/EX ex_vipt_lin (zero duplicate vipt_probe_lin_r / vipt_linear_r FFs!)
     // Low 12 page-offset bits are invariant across CR0.PG -> decouples CR0[31] from l1_cache Equal11 / vipt_patch_fwd!
-    // Even/odd banked L1D resolves any intra-line load (lin[3:0] + bytes <= 16) in 1 cycle!
-    wire ex_load_single_line  = !ex_vipt_bytes[3] && (({1'b0, ex_vipt_lin[3:0]} + {2'b00, ex_vipt_bytes[2:0]}) <= 5'd16);
-    wire vipt_rd_base_ok      = !dr7_any_data_r && ex_vipt_load_req && vipt_probe_match && ex_load_single_line &&
-                                (rep_vipt_pfn_valid || (!ex_vipt_seg_fault && (!cr0_pg || vipt_tlb_ok)));
+    // Even/odd banked L1D resolves any intra-line load (lin[3:0] + bytes <= 16) in 1 cycle,
+    // and exposes line-S low bytes on same-page 16B line-crossing loads (lin[11:4] != 8'hFF) for 2-cycle Stage-M split replay!
+    wire ex_load_single_line   = !ex_vipt_bytes[3] && (({1'b0, ex_vipt_lin[3:0]} + {2'b00, ex_vipt_bytes[2:0]}) <= 5'd16);
+    wire ex_load_split_same_pg = !ex_vipt_bytes[3] && !ex_load_single_line &&
+                                 (ex_vipt_bytes <= 4'd4) && (ex_vipt_lin[11:4] != 8'hFF);
+    wire vipt_rd_base_ok       = !dr7_any_data_r && ex_vipt_load_req && vipt_probe_match &&
+                                 (ex_load_single_line || ex_load_split_same_pg) &&
+                                 (rep_vipt_pfn_valid || (!ex_vipt_seg_fault && (!cr0_pg || vipt_tlb_ok)));
     wire e_pre_rd_miss_launch = !auth_done && e_pre_rd_miss_req && !dr7_any_data_r && e_pre_rd_tlb_ok;
-    wire e_pre_st_miss_launch = !auth_done && e_pre_st_req && !dr7_any_data_r &&
-                                (e_pre_st_vga_ok || (e_pre_st_tlb_ok && !dcache_wr_ready));
     wire fast_rd_miss_launch  = e_pre_rd_miss_launch;
-    wire fast_st_miss_launch  = e_pre_st_miss_launch;
 
     assign dcache_vipt_resolve_valid         = vipt_rd_base_ok && (rep_vipt_pfn_valid || !ex_load_vga);
     assign dcache_vipt_resolve_phys_addr_raw = {rep_vipt_pfn_valid ? rep_vipt_pfn :
                                                 (!cr0_pg ? vipt_probe_lin_r[31:12] : vipt_tlb_phys[31:12]),
                                                 vipt_probe_lin_r[11:0]};
+    assign dcache_vipt_resolve_bytes         = ex_vipt_bytes[2:0];
 
     assign vipt_rd_tlb_ok_out = !cr0_pg || vipt_tlb_ok;
     assign vipt_wr_tlb_ok_out = ex_tlb_ok;
@@ -551,14 +510,23 @@ module z486_mmu_arb (
         endcase
     end
 
-    // Allow fast_store_valid even when mstate is servicing instruction-cache line fetches!
-    wire mmu_dcache_busy = (mstate == MS_WALK_P0) || (mstate == MS_WALK_P1) || (mstate == MS_IC_WALK) ||
-                           (mstate == MS_CHUNK_REQ) || (mstate == MS_CHUNK_WAIT) ||
-                           (mstate == MS_IO_REQ) || (mstate == MS_IO_WAIT) ||
-                           (mstate == MS_INTA_1) || (mstate == MS_INTA_2);
+    // Pre-registered 1-bit FF mmu_dcache_busy_r (severs 14-state mstate decode from e_pre_st_hit -> e_can_chain_m!)
+    reg mmu_dcache_busy_r;
+    function automatic logic mstate_is_dcache_busy_fn(input mstate_t st);
+        mstate_is_dcache_busy_fn = (st == MS_WALK_P0) || (st == MS_WALK_P1) || (st == MS_IC_WALK) ||
+                                   (st == MS_CHUNK_REQ) || (st == MS_CHUNK_WAIT) || (st == MS_DBG_CHK) ||
+                                   (st == MS_INTA_1) || (st == MS_INTA_2);
+    endfunction
+    // synthesis translate_off
+    always_ff @(posedge clk) begin
+        if (reset_n && (mmu_dcache_busy_r !== mstate_is_dcache_busy_fn(mstate)))
+            $fatal(1, "mmu_dcache_busy_r mismatch: r=%b mstate=%0d", mmu_dcache_busy_r, mstate);
+    end
+    // synthesis translate_on
 
-    // Pure-FF E-stage fast store readiness (4 FFs = 1 LUT!); all stores commit via e_pre_st_req!
-    wire e_pre_st_ready_c           = !dr7_any_data_r && !mmu_dcache_busy && e_pre_st_tlb_ok && dcache_wr_ready;
+    // Pure-FF E-stage fast store readiness (posted RAM + VGA/LFB stores both commit in 1 cycle!)
+    wire e_pre_st_ready_c           = !dr7_any_data_r && !mmu_dcache_busy_r &&
+                                      (e_pre_st_tlb_ok || e_pre_st_vga_ok) && dcache_wr_ready;
     assign e_pre_st_hit             = e_pre_st_ready_c;
     assign vipt_probe_w_ok_out      = !dr7_any_data_r && !ex_vipt_seg_fault && ex_vipt_single_dw && ex_tlb_ok;
     assign fast_store_valid         = e_pre_st_req && e_pre_st_ready_c;
@@ -566,8 +534,11 @@ module z486_mmu_arb (
     assign fast_store_be            = e_pre_store_be;
     assign fast_store_wdata         = e_pre_wdata << {e_pre_lin[1:0], 3'b000};
 
-    assign ex_vipt_hit   = dcache_vipt_resolve_valid && dcache_vipt_resolve_hit;
-    assign ex_vipt_rdata = dcache_vipt_resolve_data;
+    // Keep ex_vipt_hit as a single 2-input AND after dcache tag match (Equal22)
+    (* keep *) wire ex_vipt_single_ok_k = ex_load_single_line && dcache_vipt_resolve_valid;
+    assign ex_vipt_hit          = ex_vipt_single_ok_k && dcache_vipt_resolve_hit;
+    assign ex_vipt_split_lo_hit = ex_load_split_same_pg && dcache_vipt_resolve_valid && dcache_vipt_resolve_hit;
+    assign ex_vipt_rdata        = dcache_vipt_resolve_data;
 
     // -------------------------------------------------------------------------
     // Authoritative Demand & Prefetch Arbitrator State Machine
@@ -587,11 +558,31 @@ module z486_mmu_arb (
     logic [2:0]       pf_ic_pfcode_r;
     assign auth_rdata64 = ardata_r;
 
-    // Authoritative Registered-Only Data Watchpoint Matcher (VIPT disabled whenever dr7_any_data_r==1!)
-    wire [3:0]  dbg_hits_comb = calc_dbg_data_hits(
-        alin_r, abytes_r, (akind_r == AUTH_WR),
-        dr0, dr1, dr2, dr3, dr7
-    );
+    // Single-DR/cycle Data Watchpoint Matcher (evaluated in MS_DBG_CHK when dr7_any_data_r==1)
+    wire [31:0] dbg_cur_dr   = (dbg_idx_r == 2'd0) ? dr0 :
+                               (dbg_idx_r == 2'd1) ? dr1 :
+                               (dbg_idx_r == 2'd2) ? dr2 : dr3;
+    wire [1:0]  dbg_cur_rw   = (dbg_idx_r == 2'd0) ? dr7[17:16] :
+                               (dbg_idx_r == 2'd1) ? dr7[21:20] :
+                               (dbg_idx_r == 2'd2) ? dr7[25:24] : dr7[29:28];
+    wire [1:0]  dbg_cur_dlen = (dbg_idx_r == 2'd0) ? dr7[19:18] :
+                               (dbg_idx_r == 2'd1) ? dr7[23:22] :
+                               (dbg_idx_r == 2'd2) ? dr7[27:26] : dr7[31:30];
+    wire [4:0]  dbg_acc_lo5  = {1'b0, alin_r[3:0]};
+    wire [4:0]  dbg_acc_hi5  = {1'b0, alin_r[3:0]} + {1'b0, (abytes_r == 4'd0) ? 4'd0 : (abytes_r - 4'd1)};
+    wire [1:0]  dbg_lo2      = (dbg_cur_dlen == 2'd0) ? dbg_cur_dr[1:0] :
+                               (dbg_cur_dlen == 2'd1) ? {dbg_cur_dr[1], 1'b0} : 2'b00;
+    wire [1:0]  dbg_sz_m1    = (dbg_cur_dlen == 2'd0) ? 2'd0 :
+                               (dbg_cur_dlen == 2'd1) ? 2'd1 : 2'd3;
+    wire [3:0]  dbg_wp_lo4   = {dbg_cur_dr[3:2], dbg_lo2};
+    wire [3:0]  dbg_wp_hi4   = {dbg_cur_dr[3:2], dbg_lo2 | dbg_sz_m1};
+    wire        dbg_hi_eq0   = (dbg_cur_dr[31:4] == alin_r[31:4]);
+    wire        dbg_hi_eq1   = (alin_r[31:4] != 28'hFFF_FFFF) && dbg_acc_hi5[4] &&
+                               (dbg_cur_dr[31:4] == (alin_r[31:4] + 28'd1));
+    wire        dbg_rw_ok    = (dbg_cur_rw == 2'd3) || ((dbg_cur_rw == 2'd1) && (akind_r == AUTH_WR));
+    wire        dbg_cur_hit  = (dr7 != 32'd0) && dbg_rw_ok &&
+                               ((dbg_hi_eq0 && (dbg_acc_lo5 <= {1'b0, dbg_wp_hi4}) && (dbg_acc_hi5 >= {1'b0, dbg_wp_lo4})) ||
+                                (dbg_hi_eq1 && (dbg_acc_hi5[3:0] >= dbg_wp_lo4)));
     assign dbg_data_match_out    = dbg_match_r;
     assign dbg_data_trap_hit_out = dbg_trap_r;
 
@@ -618,7 +609,7 @@ module z486_mmu_arb (
     assign pf_ic_accepted = ic_fast_can_issue ? icache_req_accepted
                                               : (!ic_fast_hit && !ic_fast_busy &&
                                                  (mstate == MS_IDLE) && !(auth_req && !auth_done) &&
-                                                 !fast_st_miss_launch && !fast_rd_miss_launch && pf_ic_req);
+                                                 !fast_rd_miss_launch && pf_ic_req);
     assign pf_ic_done     = ic_fast_done || ic_slow_done || pf_ic_done_r;
     assign pf_ic_pfault   = (ic_fast_done || ic_slow_done) ? 1'b0 : pf_ic_pfault_r;
     assign pf_ic_pfcode   = pf_ic_pfcode_r;
@@ -632,6 +623,9 @@ module z486_mmu_arb (
                            (!auth_is_wr || (!(auth_user_m || cr0_wp) || tlb_writable));
     assign vipt_refill_valid = (mstate == MS_CHK_P0) && !auth_seg_fault && cr0_pg &&
                                tlb_hit && auth_p0_perm_ok && !(auth_is_wr && !tlb_dirty);
+
+    wire chunk_is_io = (akind_r == AUTH_IO_RD) || (akind_r == AUTH_IO_WR);
+    wire chunk_is_wr = (akind_r == AUTH_WR)    || (akind_r == AUTH_IO_WR);
 
     // Current chunk physical address, byte enables & single shared 64-bit read-merge shifter
     logic [31:0] cur_chunk_lin, cur_chunk_phys;
@@ -663,9 +657,13 @@ module z486_mmu_arb (
             3'd3:    cur_chunk_be = 4'h7 << cur_chunk_lin[1:0];
             default: cur_chunk_be = 4'hF;
         endcase
-        cur_chunk_wdata = awdata_r[31:0] << {cur_chunk_lin[1:0], 3'b000};
+        begin
+            logic [63:0] awdata_sh_c;
+            awdata_sh_c     = awdata_r >> {aidx_r[2:0], 3'b000};
+            cur_chunk_wdata = awdata_sh_c[31:0] << {cur_chunk_lin[1:0], 3'b000};
+        end
 
-        rd_len = ((mstate == MS_CHUNK_WAIT) || (mstate == MS_IO_WAIT)) ? achunk_r[2:0] : cur_chunk_len;
+        rd_len = (mstate == MS_CHUNK_WAIT) ? achunk_r[2:0] : cur_chunk_len;
         sh_rd  = dcache_rdata >> {cur_chunk_lin[1:0], 3'b000};
         m64    = (rd_len == 3'd1) ? 64'hFF :
                  (rd_len == 3'd2) ? 64'hFFFF :
@@ -699,27 +697,20 @@ module z486_mmu_arb (
             dcache_req_write            = pw_mem_wr;
             dcache_req_be               = 4'hF;
             dcache_req_wdata            = pw_mem_wdata;
-            dcache_req_is_vga_mem       = z486_pkg::is_device_page(pw_addr_a20[31:12]);
+            dcache_req_is_vga_mem       = 1'b0;
             pw_mem_ready                = pw_mem_wr ? dcache_req_complete : dcache_read_complete;
         end else begin
             case (mstate)
                 MS_CHUNK_REQ: begin
                     dcache_req_valid            = 1'b1;
-                    dcache_req_phys_addr_raw    = cur_chunk_phys;
+                    dcache_req_phys_addr_raw    = chunk_is_io ? {16'd0, cur_chunk_lin[15:0]} : cur_chunk_phys;
                     dcache_req_preread_offset   = cur_chunk_phys[11:0];
-                    dcache_req_preread_priority = 1'b1;
-                    dcache_req_write            = (akind_r == AUTH_WR);
+                    dcache_req_preread_priority = !chunk_is_io;
+                    dcache_req_write            = chunk_is_wr;
                     dcache_req_be               = cur_chunk_be;
                     dcache_req_wdata            = cur_chunk_wdata;
-                    dcache_req_is_vga_mem       = cur_chunk_vga;
-                end
-                MS_IO_REQ: begin
-                    dcache_req_valid          = 1'b1;
-                    dcache_req_phys_addr_raw  = {16'd0, cur_chunk_lin[15:0]};
-                    dcache_req_write          = (akind_r == AUTH_IO_WR);
-                    dcache_req_be             = cur_chunk_be;
-                    dcache_req_wdata          = cur_chunk_wdata;
-                    dcache_req_is_io          = 1'b1;
+                    dcache_req_is_io            = chunk_is_io;
+                    dcache_req_is_vga_mem       = !chunk_is_io && cur_chunk_vga;
                 end
                 MS_INTA_1: begin
                     dcache_req_valid         = !req_accepted_r;
@@ -739,10 +730,17 @@ module z486_mmu_arb (
     end
     assign dcache_direct_wdata = dcache_req_wdata;
 
+    task automatic set_mstate_t(input mstate_t nxt);
+        begin
+            mstate            <= nxt;
+            mmu_dcache_busy_r <= mstate_is_dcache_busy_fn(nxt);
+        end
+    endtask
+
     always_ff @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
             a20_enable_r       <= 1'b1;
-            mstate             <= MS_IDLE;
+            set_mstate_t(MS_IDLE);
             auth_done          <= 1'b0;
             auth_fault         <= 1'b0;
             auth_fault_vec     <= 8'd0;
@@ -760,6 +758,7 @@ module z486_mmu_arb (
             dbg_match_r        <= 4'd0;
             dbg_trap_r         <= 1'b0;
             dr7_any_data_r     <= 1'b0;
+            dbg_idx_r          <= 2'd0;
             akind_r            <= AUTH_RD;
             asup_r             <= 1'b0;
             aseg_lin_r         <= 1'b0;
@@ -840,7 +839,7 @@ module z486_mmu_arb (
                     wr_upd_pfn = vipt_tlb_phys[31:12];
                     wr_upd_u   = vipt_tlb_user;
                     wr_upd_vga = vipt_tlb_is_vga;
-                end else if ((mstate == MS_CHK_P0) && !wr_upd_already && !auth_seg_fault && tlb_hit && tlb_writable && tlb_dirty) begin
+                end else if ((mstate == MS_CHK_P0) && !ex_vipt_active && !wr_upd_already && !auth_seg_fault && tlb_hit && tlb_writable && tlb_dirty) begin
                     wr_upd_en  = 1'b1;
                 end else if ((mstate == MS_WALK_P0) && !wr_upd_already && pw_done && !pw_fault && pw_writable && pw_dirty) begin
                     wr_upd_en  = 1'b1;
@@ -908,30 +907,18 @@ module z486_mmu_arb (
                         ardata_r   <= 64'd0;
 
                         if (auth_kind == AUTH_INTA) begin
-                            mstate <= MS_INTA_1;
+                            set_mstate_t(MS_INTA_1);
                         end else if (auth_kind == AUTH_IO_RD || auth_kind == AUTH_IO_WR) begin
                             alin_r <= {16'd0, auth_off[15:0]};
-                            mstate <= MS_IO_REQ;
+                            set_mstate_t(MS_CHUNK_REQ);
                         end else begin
                             logic [31:0] lin_calc;
                             lin_calc       = auth_seg_linear ? auth_off : (segs[auth_seg].base + auth_off);
                             alin_r         <= lin_calc;
                             tlb_lin_addr_r <= lin_calc;
                             asplit_r       <= ({1'b0, lin_calc[11:0]} + {9'd0, auth_bytes}) > 13'h1000;
-                            mstate         <= MS_CHK_P0;
+                            set_mstate_t(MS_CHK_P0);
                         end
-                    end else if (fast_st_miss_launch) begin
-                        // Direct MS_CHUNK_REQ launch for pre-translated single-DW VGA/full-buffer stores (-2c per VGA store!)
-                        akind_r    <= AUTH_WR;
-                        aseg_lin_r <= 1'b1;
-                        abytes_r   <= e_pre_bytes;
-                        awdata_r   <= {32'd0, e_pre_wdata};
-                        ardata_r   <= 64'd0;
-                        alin_r     <= e_pre_lin;
-                        p0_pfn_r   <= e_pre_phys[31:12];
-                        p0_vga_r   <= e_pre_is_vga;
-                        asplit_r   <= 1'b0;
-                        mstate     <= MS_CHUNK_REQ;
                     end else if (fast_rd_miss_launch) begin
                         // Direct pre-translated MS_CHUNK_REQ launch from pure E-stage FFs
                         akind_r    <= AUTH_RD;
@@ -942,14 +929,14 @@ module z486_mmu_arb (
                         p0_pfn_r   <= e_pre_phys[31:12];
                         p0_vga_r   <= e_pre_is_vga;
                         asplit_r   <= 1'b0;
-                        mstate     <= MS_CHUNK_REQ;
+                        set_mstate_t(MS_CHUNK_REQ);
                     end else if (pf_ic_req && !ic_fast_hit && !ic_fast_busy) begin
                         tlb_lin_addr_r <= pf_ic_lin;
-                        mstate         <= MS_IC_CHK;
+                        set_mstate_t(MS_IC_CHK);
                     end
                 end
 
-                // --- Page 0 Translation (registered segment check runs in parallel with TLB!) ---
+                // --- Page 0 Translation (dedicated auth segment check; zero VIPT stall!) ---
                 MS_CHK_P0: begin
                     // Latch seg-fault payload unconditionally (only read when auth_fault==1) to cut auth_seg_fault -> auth_fault_err|ena!
                     auth_fault_vec     <= auth_seg_vec;
@@ -958,7 +945,7 @@ module z486_mmu_arb (
                     if (auth_seg_fault) begin
                         auth_done  <= 1'b1;
                         auth_fault <= 1'b1;
-                        mstate     <= MS_IDLE;
+                        set_mstate_t(MS_IDLE);
                     end else if (!cr0_pg) begin
                         logic [19:0] p1_vpn, la0_vpn, la1_vpn;
                         p1_vpn    = alin_r[31:12] + 20'd1;
@@ -970,9 +957,9 @@ module z486_mmu_arb (
                         p1_vga_r  <= z486_pkg::is_device_page(la1_vpn);
                         if (akind_r == AUTH_PROBE_W) begin
                             auth_done <= 1'b1;
-                            mstate    <= MS_IDLE;
+                            set_mstate_t(MS_IDLE);
                         end else begin
-                            mstate <= MS_CHUNK_REQ;
+                            set_mstate_t(MS_CHUNK_REQ);
                         end
                     end else if (tlb_hit) begin
                         if (!auth_p0_perm_ok) begin
@@ -982,31 +969,31 @@ module z486_mmu_arb (
                             auth_fault_has_err <= 1'b1;
                             auth_fault_err     <= {13'd0, auth_user_m, auth_is_wr, 1'b1};
                             auth_cr2_we        <= 1'b1;
-                            mstate             <= MS_IDLE;
+                            set_mstate_t(MS_IDLE);
                         end else if (auth_is_wr && !tlb_dirty) begin
                             // Need walker to set PTE.D = 1
                             pw_walk_req <= 1'b1;
                             pw_is_write <= 1'b1;
                             pw_cpl      <= asup_r ? 2'd0 : cpl;
-                            mstate      <= MS_WALK_P0;
+                            set_mstate_t(MS_WALK_P0);
                         end else begin
                             p0_pfn_r <= tlb_phys_addr[31:12];
                             p0_vga_r <= tlb_is_vga_mem;
                             if (asplit_r) begin
                                 tlb_lin_addr_r <= {alin_r[31:12] + 20'd1, 12'h000};
-                                mstate         <= MS_CHK_P1;
+                                set_mstate_t(MS_CHK_P1);
                             end else if (akind_r == AUTH_PROBE_W) begin
                                 auth_done <= 1'b1;
-                                mstate    <= MS_IDLE;
+                                set_mstate_t(MS_IDLE);
                             end else begin
-                                mstate <= MS_CHUNK_REQ;
+                                set_mstate_t(MS_CHUNK_REQ);
                             end
                         end
                     end else begin
                         pw_walk_req <= 1'b1;
                         pw_is_write <= auth_is_wr;
                         pw_cpl      <= asup_r ? 2'd0 : cpl;
-                        mstate      <= MS_WALK_P0;
+                        set_mstate_t(MS_WALK_P0);
                     end
                 end
 
@@ -1019,7 +1006,7 @@ module z486_mmu_arb (
                             auth_fault_has_err <= 1'b1;
                             auth_fault_err     <= {13'd0, pw_fault_code};
                             auth_cr2_we        <= 1'b1;
-                            mstate             <= MS_IDLE;
+                            set_mstate_t(MS_IDLE);
                         end else begin
                             logic [19:0] pfn_a20;
                             pfn_a20  = a20_enable_r ? pw_pfn : (pw_pfn & ~20'h00100);
@@ -1027,12 +1014,12 @@ module z486_mmu_arb (
                             p0_vga_r <= z486_pkg::is_device_page(pfn_a20);
                             if (asplit_r) begin
                                 tlb_lin_addr_r <= {alin_r[31:12] + 20'd1, 12'h000};
-                                mstate         <= MS_CHK_P1;
+                                set_mstate_t(MS_CHK_P1);
                             end else if (akind_r == AUTH_PROBE_W) begin
                                 auth_done <= 1'b1;
-                                mstate    <= MS_IDLE;
+                                set_mstate_t(MS_IDLE);
                             end else begin
-                                mstate <= MS_CHUNK_REQ;
+                                set_mstate_t(MS_CHUNK_REQ);
                             end
                         end
                     end
@@ -1048,23 +1035,23 @@ module z486_mmu_arb (
                             auth_fault_has_err <= 1'b1;
                             auth_fault_err     <= {13'd0, auth_user_m, auth_is_wr, 1'b1};
                             auth_cr2_we        <= 1'b1;
-                            mstate             <= MS_IDLE;
+                            set_mstate_t(MS_IDLE);
                         end else if (auth_is_wr && !tlb_dirty) begin
                             pw_walk_req <= 1'b1;
                             pw_is_write <= 1'b1;
                             pw_cpl      <= asup_r ? 2'd0 : cpl;
-                            mstate      <= MS_WALK_P1;
+                            set_mstate_t(MS_WALK_P1);
                         end else begin
                             p1_pfn_r <= tlb_phys_addr[31:12];
                             p1_vga_r <= tlb_is_vga_mem;
-                            if (akind_r == AUTH_PROBE_W) begin auth_done <= 1'b1; mstate <= MS_IDLE; end
-                            else mstate <= MS_CHUNK_REQ;
+                            if (akind_r == AUTH_PROBE_W) begin auth_done <= 1'b1; set_mstate_t(MS_IDLE); end
+                            else set_mstate_t(MS_CHUNK_REQ);
                         end
                     end else begin
                         pw_walk_req <= 1'b1;
                         pw_is_write <= auth_is_wr;
                         pw_cpl      <= asup_r ? 2'd0 : cpl;
-                        mstate      <= MS_WALK_P1;
+                        set_mstate_t(MS_WALK_P1);
                     end
                 end
 
@@ -1077,51 +1064,49 @@ module z486_mmu_arb (
                             auth_fault_has_err <= 1'b1;
                             auth_fault_err     <= {13'd0, pw_fault_code};
                             auth_cr2_we        <= 1'b1;
-                            mstate             <= MS_IDLE;
+                            set_mstate_t(MS_IDLE);
                         end else begin
                             logic [19:0] pfn_a20;
                             pfn_a20  = a20_enable_r ? pw_pfn : (pw_pfn & ~20'h00100);
                             p1_pfn_r <= pw_pfn;
                             p1_vga_r <= z486_pkg::is_device_page(pfn_a20);
-                            if (akind_r == AUTH_PROBE_W) begin auth_done <= 1'b1; mstate <= MS_IDLE; end
-                            else mstate <= MS_CHUNK_REQ;
+                            if (akind_r == AUTH_PROBE_W) begin auth_done <= 1'b1; set_mstate_t(MS_IDLE); end
+                            else set_mstate_t(MS_CHUNK_REQ);
                         end
                     end
                 end
 
-                // --- Dword-Aligned Chunk Loop (1..8 bytes, aligned or unaligned) ---
+                // --- Dword-Aligned Memory & I/O Chunk Loop (1..8 bytes, aligned or unaligned) ---
                 MS_CHUNK_REQ: begin
                     achunk_r <= {1'b0, cur_chunk_len};
                     if (dcache_req_accepted) begin
-                        if (akind_r == AUTH_WR) begin
+                        if (chunk_is_wr) begin
                             if ((aidx_r + {1'b0, cur_chunk_len}) >= abytes_r) begin
-                                if (!aseg_lin_r) begin
-                                    dbg_match_r <= dbg_match_r | dbg_hits_comb;
-                                    if ((dbg_hits_comb & dr7_en_mask) != 4'd0) dbg_trap_r <= 1'b1;
+                                if (!chunk_is_io && !aseg_lin_r && dr7_any_data_r) begin
+                                    dbg_idx_r <= 2'd0;
+                                    set_mstate_t(MS_DBG_CHK);
+                                end else begin
+                                    auth_done <= 1'b1;
+                                    set_mstate_t(MS_IDLE);
                                 end
-                                auth_done <= 1'b1;
-                                mstate    <= MS_IDLE;
                             end else begin
                                 aidx_next = aidx_r + {1'b0, cur_chunk_len};
-                                awdata_r <= (cur_chunk_len == 3'd1) ? {8'd0,  awdata_r[63:8]}  :
-                                            (cur_chunk_len == 3'd2) ? {16'd0, awdata_r[63:16]} :
-                                            (cur_chunk_len == 3'd3) ? {24'd0, awdata_r[63:24]} :
-                                                                      {32'd0, awdata_r[63:32]};
                             end
                         end else if (dcache_read_complete) begin
                             ardata_r <= chunk_rd_merged;
                             if ((aidx_r + {1'b0, cur_chunk_len}) >= abytes_r) begin
-                                if (!aseg_lin_r) begin
-                                    dbg_match_r <= dbg_match_r | dbg_hits_comb;
-                                    if ((dbg_hits_comb & dr7_en_mask) != 4'd0) dbg_trap_r <= 1'b1;
+                                if (!chunk_is_io && !aseg_lin_r && dr7_any_data_r) begin
+                                    dbg_idx_r <= 2'd0;
+                                    set_mstate_t(MS_DBG_CHK);
+                                end else begin
+                                    auth_done <= 1'b1;
+                                    set_mstate_t(MS_IDLE);
                                 end
-                                auth_done    <= 1'b1;
-                                mstate       <= MS_IDLE;
                             end else begin
                                 aidx_next = aidx_r + {1'b0, cur_chunk_len};
                             end
                         end else begin
-                            mstate <= MS_CHUNK_WAIT;
+                            set_mstate_t(MS_CHUNK_WAIT);
                         end
                     end
                 end
@@ -1130,58 +1115,31 @@ module z486_mmu_arb (
                     if (dcache_read_complete) begin
                         ardata_r <= chunk_rd_merged;
                         if ((aidx_r + achunk_r) >= abytes_r) begin
-                            if (!aseg_lin_r) begin
-                                dbg_match_r <= dbg_match_r | dbg_hits_comb;
-                                if ((dbg_hits_comb & dr7_en_mask) != 4'd0) dbg_trap_r <= 1'b1;
-                            end
-                            auth_done    <= 1'b1;
-                            mstate       <= MS_IDLE;
-                        end else begin
-                            aidx_next = aidx_r + achunk_r;
-                            mstate <= MS_CHUNK_REQ;
-                        end
-                    end
-                end
-
-                // --- I/O Port Chunk Loop ---
-                MS_IO_REQ: begin
-                    achunk_r <= {1'b0, cur_chunk_len};
-                    if (dcache_req_accepted) begin
-                        if (akind_r == AUTH_IO_WR) begin
-                            if ((aidx_r + {1'b0, cur_chunk_len}) >= abytes_r) begin
+                            if (!chunk_is_io && !aseg_lin_r && dr7_any_data_r) begin
+                                dbg_idx_r <= 2'd0;
+                                set_mstate_t(MS_DBG_CHK);
+                            end else begin
                                 auth_done <= 1'b1;
-                                mstate    <= MS_IDLE;
-                            end else begin
-                                aidx_next = aidx_r + {1'b0, cur_chunk_len};
-                                awdata_r <= (cur_chunk_len == 3'd1) ? {8'd0,  awdata_r[63:8]}  :
-                                            (cur_chunk_len == 3'd2) ? {16'd0, awdata_r[63:16]} :
-                                            (cur_chunk_len == 3'd3) ? {24'd0, awdata_r[63:24]} :
-                                                                      {32'd0, awdata_r[63:32]};
-                            end
-                        end else if (dcache_read_complete) begin
-                            ardata_r <= chunk_rd_merged;
-                            if ((aidx_r + {1'b0, cur_chunk_len}) >= abytes_r) begin
-                                auth_done    <= 1'b1;
-                                mstate       <= MS_IDLE;
-                            end else begin
-                                aidx_next = aidx_r + {1'b0, cur_chunk_len};
+                                set_mstate_t(MS_IDLE);
                             end
                         end else begin
-                            mstate <= MS_IO_WAIT;
+                            aidx_next = aidx_r + achunk_r;
+                            set_mstate_t(MS_CHUNK_REQ);
                         end
                     end
                 end
 
-                MS_IO_WAIT: begin
-                    if (dcache_read_complete) begin
-                        ardata_r <= chunk_rd_merged;
-                        if ((aidx_r + achunk_r) >= abytes_r) begin
-                            auth_done    <= 1'b1;
-                            mstate       <= MS_IDLE;
-                        end else begin
-                            aidx_next = aidx_r + achunk_r;
-                            mstate <= MS_IO_REQ;
-                        end
+                // --- Serialized 1-DR/cycle Data Watchpoint Check (only when dr7_any_data_r==1) ---
+                MS_DBG_CHK: begin
+                    if (dbg_cur_hit) begin
+                        dbg_match_r[dbg_idx_r] <= 1'b1;
+                        if (dr7_en_mask[dbg_idx_r]) dbg_trap_r <= 1'b1;
+                    end
+                    if (dbg_idx_r == 2'd3) begin
+                        auth_done <= 1'b1;
+                        set_mstate_t(MS_IDLE);
+                    end else begin
+                        dbg_idx_r <= dbg_idx_r + 2'd1;
                     end
                 end
 
@@ -1190,7 +1148,7 @@ module z486_mmu_arb (
                     if (dcache_req_accepted) req_accepted_r <= 1'b1;
                     if (dcache_read_complete) begin
                         req_accepted_r <= 1'b0;
-                        mstate         <= MS_INTA_2;
+                        set_mstate_t(MS_INTA_2);
                     end
                 end
 
@@ -1200,7 +1158,7 @@ module z486_mmu_arb (
                         req_accepted_r <= 1'b0;
                         ardata_r       <= {56'd0, dcache_rdata[7:0]};
                         auth_done      <= 1'b1;
-                        mstate         <= MS_IDLE;
+                        set_mstate_t(MS_IDLE);
                     end
                 end
 
@@ -1213,16 +1171,16 @@ module z486_mmu_arb (
                             pf_ic_done_r   <= 1'b1;
                             pf_ic_pfault_r <= 1'b1;
                             pf_ic_pfcode_r <= {ic_user, 1'b0, 1'b1};
-                            mstate         <= MS_IDLE;
+                            set_mstate_t(MS_IDLE);
                         end else begin
                             ic_pfn_r <= tlb_phys_addr[31:12];
-                            mstate   <= MS_IC_REQ;
+                            set_mstate_t(MS_IC_REQ);
                         end
                     end else begin
                         pw_walk_req <= 1'b1;
                         pw_is_write <= 1'b0;
                         pw_cpl      <= cpl;
-                        mstate      <= MS_IC_WALK;
+                        set_mstate_t(MS_IC_WALK);
                     end
                 end
 
@@ -1232,10 +1190,10 @@ module z486_mmu_arb (
                             pf_ic_done_r   <= 1'b1;
                             pf_ic_pfault_r <= 1'b1;
                             pf_ic_pfcode_r <= pw_fault_code;
-                            mstate         <= MS_IDLE;
+                            set_mstate_t(MS_IDLE);
                         end else begin
                             ic_pfn_r <= pw_pfn;
-                            mstate   <= MS_IC_REQ;
+                            set_mstate_t(MS_IC_REQ);
                         end
                     end
                 end
@@ -1243,20 +1201,20 @@ module z486_mmu_arb (
                 MS_IC_REQ: begin
                     if (icache_req_accepted) begin
                         if (icache_req_complete) begin
-                            mstate <= MS_IDLE;
+                            set_mstate_t(MS_IDLE);
                         end else begin
-                            mstate <= MS_IC_WAIT;
+                            set_mstate_t(MS_IC_WAIT);
                         end
                     end
                 end
 
                 MS_IC_WAIT: begin
                     if (icache_req_complete) begin
-                        mstate <= MS_IDLE;
+                        set_mstate_t(MS_IDLE);
                     end
                 end
 
-                default: mstate <= MS_IDLE;
+                default: set_mstate_t(MS_IDLE);
             endcase
             aidx_r <= aidx_next;
         end

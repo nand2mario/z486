@@ -1,5 +1,5 @@
 //
-// z486 Prefetch Queue (32B) + 512-Entry M10K BTB + 4-Entry RSB + 2-Line Loop Cache
+// z486x Prefetch Queue (32B) + 512-Entry M10K BTB + 4-Entry RSB + 2-Line Loop Cache
 // Optimized for Cyclone V Fmax (flat 4-level barrel-aligned refill, 0 FF arrays in BTB).
 //
 `include "z486_platform.svh"
@@ -67,6 +67,12 @@ module z486_btb_pf (
     output logic         ibuf_b0_is_0f,       // Registered predecode of (ibuf_bytes[0] == 8'h0F)
     output logic         ibuf_b0_is_66,       // Registered predecode of (ibuf_bytes[0] == 8'h66)
     output logic         ibuf_b0_is_67,       // Registered predecode of (ibuf_bytes[0] == 8'h67)
+    output logic         ibuf_b0_mrm0,        // Fill-time predecoded 1B has_modrm
+    output logic [2:0]   ibuf_b0_imm0,        // Fill-time predecoded 1B imm class (0..7)
+    output logic [2:0]   ibuf_b0_p1,          // Fill-time predecoded 0F {mrm1, ik4, ik1}
+    output logic         ibuf_b1_mrm0,
+    output logic [2:0]   ibuf_b1_imm0,
+    output logic [2:0]   ibuf_b1_p1,
     output logic         ibuf_fault_valid,    // 1 if tail byte [ibuf_count-1] is a fetch fault marker
     output logic [1:0]   ibuf_fault_kind,     // 1=#GP(0) CS limit, 2=#PF
     output logic [31:0]  ibuf_pf_lin,
@@ -168,19 +174,72 @@ module z486_btb_pf (
         end
     endfunction
 
+    function automatic logic is_mrm0_fn(input logic [7:0] b);
+        begin
+            is_mrm0_fn = ((b[7:6] == 2'b00) && !b[2]) ||
+                         (b == 8'h62) || (b == 8'h63) || (b == 8'h69) || (b == 8'h6B) ||
+                         (b[7:4] == 4'h8) ||
+                         (b == 8'hC0) || (b == 8'hC1) || (b[7:2] == 6'b1100_01) ||
+                         (b[7:2] == 6'b1101_00) || (b[7:3] == 5'b1101_1) ||
+                         (b[7:1] == 7'b1111_011) || (b[7:1] == 7'b1111_111);
+        end
+    endfunction
+
+    function automatic logic [2:0] imm0_class_fn(input logic [7:0] b);
+        begin
+            if (b[7:1] == 7'b1111_011)           imm0_class_fn = 3'd7; // F6/F7
+            else if (b == 8'h9A || b == 8'hEA)   imm0_class_fn = 3'd6; // far
+            else if (b[7:2] == 6'b1010_00)       imm0_class_fn = 3'd5; // asz (moffs)
+            else if (((b[7:6] == 2'b00) && (b[2:0] == 3'd5)) ||
+                     (b[7:3] == 5'b1011_1) ||
+                     (b == 8'h68) || (b == 8'h69) || (b == 8'h81) || (b == 8'hA9) ||
+                     (b == 8'hC7) || (b == 8'hE8) || (b == 8'hE9))
+                                                 imm0_class_fn = 3'd4; // osz
+            else if (b == 8'hC8)                 imm0_class_fn = 3'd3; // ENTER (3B)
+            else if (b == 8'hC2 || b == 8'hCA)   imm0_class_fn = 3'd2; // RET imm16 (2B)
+            else if (((b[7:6] == 2'b00) && (b[2:0] == 3'd4)) ||
+                     (b[7:4] == 4'h7) || (b[7:3] == 5'b1011_0) || (b[7:3] == 5'b1110_0) ||
+                     (b == 8'h6A) || (b == 8'h6B) || (b == 8'h80) || (b == 8'h82) || (b == 8'h83) ||
+                     (b == 8'hA8) || (b == 8'hC0) || (b == 8'hC1) || (b == 8'hC6) || (b == 8'hCD) ||
+                     (b == 8'hD4) || (b == 8'hD5) || (b == 8'hEB))
+                                                 imm0_class_fn = 3'd1; // 1B
+            else                                 imm0_class_fn = 3'd0; // 0B
+        end
+    endfunction
+
+    function automatic logic [2:0] p1_predec_fn(input logic [7:0] b);
+        logic mrm, ik4, ik1;
+        begin
+            mrm = (b[7:2] == 6'b0000_00) ||
+                  ((b[7:4] == 4'h2) && (b[3:0] <= 4'd4 || b[3:0] == 4'd6)) ||
+                  (b[7:4] == 4'h9) ||
+                  (b == 8'hA3) || (b == 8'hA4) || (b == 8'hA5) ||
+                  (b == 8'hAB) || (b == 8'hAC) || (b == 8'hAD) || (b == 8'hAF) ||
+                  (b[7:3] == 5'b1011_0) ||
+                  ((b[7:4] == 4'hB) && (b[3:0] >= 4'hA)) ||
+                  (b[7:1] == 7'b1100_000);
+            ik4 = (b[7:4] == 4'h8);
+            ik1 = (b == 8'hA4) || (b == 8'hAC) || (b == 8'hBA);
+            p1_predec_fn = {mrm, ik4, ik1};
+        end
+    endfunction
+
     logic [7:0]  q_data   [0:31];
     logic [31:0] q_is_pfx, q_is_0f, q_is_66, q_is_67;
+    logic [31:0] q_mrm0;
+    logic [2:0]  q_imm0   [0:31];
+    logic [2:0]  q_p1     [0:31];
     (* preserve *) logic [4:0] rd_ptr;
     (* preserve, maxfan = 24 *) logic [4:0] rd_ptr_d1;
     logic [4:0] wr_ptr;
     wire d1_cons_f    /* synthesis keep */ = d1_consume_valid;
     wire d1_cons_rd   /* synthesis keep */ = d1_consume_valid;
-    wire d1_cons_eip  /* synthesis keep */ = d1_consume_valid;
-    wire d1_cons_btb  /* synthesis keep */ = d1_consume_valid;
-    wire d1_redir_f   /* synthesis keep */ = d1_redirect_valid;
+    wire d1_cons_eip  = d1_consume_valid;
+    wire d1_cons_btb  = d1_consume_valid;
+    (* keep, maxfan = 16 *) wire d1_redir_f = d1_redirect_valid;
     wire d1_redir_rd  /* synthesis keep */ = d1_redirect_valid;
-    wire d1_redir_eip /* synthesis keep */ = d1_redirect_valid;
-    wire d1_redir_btb /* synthesis keep */ = d1_redirect_valid;
+    wire d1_redir_eip = d1_redirect_valid;
+    wire d1_redir_btb = d1_redirect_valid;
     logic [5:0]  q_cnt;
     logic [5:0]  q_hist_cnt;        // Valid consumed history bytes immediately before d1_eip
     logic [31:0] pf_eip;
@@ -204,15 +263,17 @@ module z486_btb_pf (
     assign ibuf_pf_lin      = pf_fault_lin_r;
     assign ibuf_pf_code     = pf_fault_code_r;
 
-    // Dedicated low-fanout rd_ptr_d1 feeds critical D1 bytes [0..3] & prefix flags; rd_ptr feeds disp/imm [4..11]
-    logic [7:0] rd_s1_d1 [0:6];
-    logic [7:0] rd_s1_hi [0:14];
+    // Dedicated low-fanout rd_ptr_d1 drives critical D1 bytes [0..3] with ZERO +1 block adder (wired +4 rotation!)
+    logic [7:0] q_data_b1 [0:31];
+    logic [7:0] rd_s1_d1  [0:6];
+    logic [7:0] rd_s1_hi  [4:14];
     always_comb begin
-        for (int i = 0; i < 7; i++) begin
-            logic [2:0] blk3;
-            blk3        = rd_ptr_d1[4:2] + 3'(i >> 2);
-            rd_s1_d1[i] = q_data[{blk3, 2'(i & 3)}];
-        end
+        for (int s = 0; s < 32; s++)
+            q_data_b1[s] = q_data[(s + 4) & 31];
+        for (int i = 0; i < 4; i++)
+            rd_s1_d1[i] = q_data[{rd_ptr_d1[4:2], 2'(i)}];
+        for (int i = 0; i < 3; i++)
+            rd_s1_d1[4 + i] = q_data_b1[{rd_ptr_d1[4:2], 2'(i)}];
         for (int i = 4; i < 15; i++) begin
             logic [2:0] blk3;
             blk3        = rd_ptr[4:2] + 3'(i >> 2);
@@ -235,12 +296,46 @@ module z486_btb_pf (
             endcase
         end
     end
-    wire [4:0] rd_ptr_p1 = rd_ptr_d1 + 5'd1;
+    // Wired +1 rotation avoids `rd_ptr_d1 + 1` adder before ALL b1 32:1 predecode muxes!
+    wire [31:0] q_is_pfx_r1 = {q_is_pfx[0], q_is_pfx[31:1]};
+    wire [31:0] q_mrm0_r1   = {q_mrm0[0],   q_mrm0[31:1]};
+    logic [2:0] q_imm0_r1 [0:31];
+    logic [2:0] q_p1_r1   [0:31];
+    always_comb begin
+        for (int i = 0; i < 32; i++) begin
+            q_imm0_r1[i] = q_imm0[(i + 1) & 31];
+            q_p1_r1[i]   = q_p1[(i + 1) & 31];
+        end
+    end
     assign ibuf_b0_is_pfx = q_is_pfx[rd_ptr_d1];
-    assign ibuf_b1_is_pfx = q_is_pfx[rd_ptr_p1];
+    assign ibuf_b1_is_pfx = q_is_pfx_r1[rd_ptr_d1];
     assign ibuf_b0_is_0f  = q_is_0f[rd_ptr_d1];
     assign ibuf_b0_is_66  = q_is_66[rd_ptr_d1];
     assign ibuf_b0_is_67  = q_is_67[rd_ptr_d1];
+    assign ibuf_b0_mrm0   = q_mrm0[rd_ptr_d1];
+    assign ibuf_b0_imm0   = q_imm0[rd_ptr_d1];
+    assign ibuf_b0_p1     = q_p1[rd_ptr_d1];
+    assign ibuf_b1_mrm0   = q_mrm0_r1[rd_ptr_d1];
+    assign ibuf_b1_imm0   = q_imm0_r1[rd_ptr_d1];
+    assign ibuf_b1_p1     = q_p1_r1[rd_ptr_d1];
+
+    // Pre-decode 16 fill lanes ONCE for prefix & opcode-length metadata (shared across q_*[s] and q_*[s+16])
+    logic [15:0] fill_is_pfx_w, fill_is_0f_w, fill_is_66_w, fill_is_67_w, fill_mrm0_w;
+    logic [2:0]  fill_imm0_w [0:15];
+    logic [2:0]  fill_p1_w   [0:15];
+    always_comb begin
+        for (int i = 0; i < 16; i++) begin
+            logic [7:0] fb;
+            fb               = pf_ic_line[i*8 +: 8];
+            fill_is_pfx_w[i] = is_pfx_or_0f(fb);
+            fill_is_0f_w[i]  = (fb == 8'h0F);
+            fill_is_66_w[i]  = (fb == 8'h66);
+            fill_is_67_w[i]  = (fb == 8'h67);
+            fill_mrm0_w[i]   = is_mrm0_fn(fb);
+            fill_imm0_w[i]   = imm0_class_fn(fb);
+            fill_p1_w[i]     = p1_predec_fn(fb);
+        end
+    end
 
     // Carry-select next D1 EIP + dedicated 9-bit BTB index adder (decoupled from 32-bit EIP carry!)
     wire [27:0] d1_eip_hi_inc = d1_eip[31:4] + 28'd1;
@@ -333,20 +428,22 @@ module z486_btb_pf (
         end
     end
 
-    // Keep smc_wr_valid (EX VIPT segment/TLB path) completely off pf_ic_req -> l1_icache!
+    // Keep smc_wr_valid & d1_redir_f completely off pf_ic_req -> z486_mmu_arb/l1_icache!
+    // Threshold q_cnt <= 15 avoids launching a wasted prefetch on a freshly filled 16B line;
+    // any rare same-cycle D1 redirect sets req_discard <= 1'b1 cleanly in the sequential block.
     wire direct_ic_ok = !pf_hold && !fault_stopped && !wait_smc_drain && !req_inflight &&
-                        (q_cnt <= 6'd16) && !cs_limit_exceeded_now;
-    wire can_issue_ic = !ex_flush_valid && !d1_redir_f && direct_ic_ok;
+                        (q_cnt <= 6'd15) && !cs_limit_exceeded_now;
+    wire can_issue_ic = !ex_flush_valid && direct_ic_ok;
 
-    assign pf_ic_req = (req_inflight && !req_mmu_owned && !req_discard) || direct_ic_ok;
+    assign pf_ic_req = (req_inflight && !req_mmu_owned && !req_discard) || can_issue_ic;
     assign pf_ic_lin = req_inflight ? req_lin_lat : pf_lin_now;
 
-    // 0-bubble in-buffer backward/forward short rel8 redirect inside 32B ring q_data (zero 32-bit add/sub!)
-    // Pure-FF gating (!req_inflight): completely severs cache_unit -> icache -> pf_ic_done from d1_ibuf_hit -> rd_ptr/q_hist_cnt!
+    // 0-bubble in-buffer backward/forward short redirect inside 32B ring q_data (allowed even while req_inflight
+    // as long as new_cnt <= 16, keeping pf_ic_done completely off d1_ibuf_hit -> rd_ptr/d1_eip!)
     wire [5:0]  back_new_cnt         = q_cnt + {1'b0, d1_back_dist5};
     wire [5:0]  fwd_new_cnt          = q_cnt - {1'b0, d1_fwd_dist5};
-    wire [5:0]  ibuf_max_cnt         = direct_ic_ok ? 6'd16 : 6'd32;
-    wire        ibuf_no_fault        = !fault_stopped && !req_inflight && !lim_marker;
+    wire [5:0]  ibuf_max_cnt         = (req_inflight || direct_ic_ok) ? 6'd16 : 6'd32;
+    wire        ibuf_no_fault        = !fault_stopped && !lim_marker;
     wire        d1_back_hit          = ibuf_no_fault && d1_back_ok &&
                                        ({1'b0, d1_back_dist5} <= q_hist_cnt) &&
                                        (back_new_cnt <= ibuf_max_cnt);
@@ -396,11 +493,14 @@ module z486_btb_pf (
             for (int i = 0; i < 4; i++) rsb_stk[i] <= 32'd0;
             for (int i = 0; i < 32; i++) begin
                 q_data[i] <= 8'd0;
+                q_imm0[i] <= 3'd0;
+                q_p1[i]   <= 3'd0;
             end
             q_is_pfx        <= 32'd0;
             q_is_0f         <= 32'd0;
             q_is_66         <= 32'd0;
             q_is_67         <= 32'd0;
+            q_mrm0          <= 32'd0;
         end else begin
             rd_ptr           <= rd_ptr_next;
             rd_ptr_d1        <= rd_ptr_next;
@@ -409,8 +509,8 @@ module z486_btb_pf (
                 wait_smc_drain <= 1'b0;
             end
 
-            // Decouple req_mmu_owned from d1_redir_f / ex_flush_valid on direct_ic_ok && pf_ic_accepted!
-            if ((req_inflight || direct_ic_ok) && pf_ic_accepted) begin
+            // Only accept new direct_ic_ok when can_issue_ic (no wasted L1I cycle on d1_redir_f / ex_flush_valid!)
+            if ((req_inflight || can_issue_ic) && pf_ic_accepted) begin
                 req_inflight  <= 1'b1;
                 req_mmu_owned <= 1'b1;
             end
@@ -434,10 +534,13 @@ module z486_btb_pf (
                 for (int s = 0; s < 32; s++) begin
                     if (w_en[s]) begin
                         q_data[s]   <= pf_ic_line[s[3:0]*8 +: 8];
-                        q_is_pfx[s] <= is_pfx_or_0f(pf_ic_line[s[3:0]*8 +: 8]);
-                        q_is_0f[s]  <= (pf_ic_line[s[3:0]*8 +: 8] == 8'h0F);
-                        q_is_66[s]  <= (pf_ic_line[s[3:0]*8 +: 8] == 8'h66);
-                        q_is_67[s]  <= (pf_ic_line[s[3:0]*8 +: 8] == 8'h67);
+                        q_is_pfx[s] <= fill_is_pfx_w[s[3:0]];
+                        q_is_0f[s]  <= fill_is_0f_w[s[3:0]];
+                        q_is_66[s]  <= fill_is_66_w[s[3:0]];
+                        q_is_67[s]  <= fill_is_67_w[s[3:0]];
+                        q_mrm0[s]   <= fill_mrm0_w[s[3:0]];
+                        q_imm0[s]   <= fill_imm0_w[s[3:0]];
+                        q_p1[s]     <= fill_p1_w[s[3:0]];
                     end
                 end
             end
@@ -487,12 +590,15 @@ module z486_btb_pf (
                 // Algebraic factoring: compute redirect (pure-FF q_cnt) & sequential (q_cnt+eff_f_cnt) history caps
                 // strictly in parallel BEFORE d1_redir_f arrives (cuts 6b sub + cmp off d1_redir_f -> q_hist_cnt!)
                 logic [5:0] norm_cnt_c, norm_cap_c, pre_hist_norm_c;
-                logic [5:0] redir_cap_c, pre_hist_redir_c;
+                logic [5:0] redir_cap_c, pre_hist_redir_c, hist_fwd_c, hist_back_c;
                 norm_cnt_c       = q_cnt + {1'b0, eff_f_cnt};
                 norm_cap_c       = 6'd32 - norm_cnt_c;
                 pre_hist_norm_c  = (q_hist_cnt > norm_cap_c) ? norm_cap_c : q_hist_cnt;
                 redir_cap_c      = 6'd32 - q_cnt;
                 pre_hist_redir_c = (q_hist_cnt > redir_cap_c) ? redir_cap_c : q_hist_cnt;
+                // Pre-compute redirect history sums BEFORE d1_redir_f (cuts Add63 off d1_redir_f -> q_hist_cnt!)
+                hist_fwd_c       = pre_hist_norm_c + {1'b0, d1_fwd_dist5};
+                hist_back_c      = pre_hist_norm_c - {1'b0, d1_back_dist5};
 
                 if (d1_redir_f) begin
                     // synthesis translate_off
@@ -505,9 +611,22 @@ module z486_btb_pf (
                     end
                     // synthesis translate_on
                     if (d1_ibuf_hit) begin
-                        q_cnt      <= d1_fwd_hit ? fwd_new_cnt : back_new_cnt;
-                        q_hist_cnt <= d1_fwd_hit ? (pre_hist_redir_c + {1'b0, d1_fwd_dist5})
-                                                 : (pre_hist_redir_c - {1'b0, d1_back_dist5});
+                        if (use_fill) begin
+                            wr_ptr <= wr_ptr + eff_f_cnt;
+                        end
+                        if (ic_pf_ret) begin
+                            fault_kind_r  <= 2'd2;
+                            fault_stopped <= 1'b1;
+                        end else if (use_ic_ret) begin
+                            if (fill_hit_lim) begin
+                                fault_kind_r  <= 2'd1;
+                                fault_stopped <= 1'b1;
+                            end else begin
+                                pf_eip <= req_eip_lat + {27'd0, fill_push_cnt};
+                            end
+                        end
+                        q_cnt      <= (d1_fwd_hit ? fwd_new_cnt : back_new_cnt) + {1'b0, eff_f_cnt};
+                        q_hist_cnt <= d1_fwd_hit ? hist_fwd_c : hist_back_c;
                     end else begin
                         wr_ptr        <= {1'b0, d1_redirect_lane4};
                         q_cnt         <= 6'd0;

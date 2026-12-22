@@ -1,5 +1,5 @@
 //
-// z486 Synchronous M10K Dispatch & Microcode ROMs
+// z486x Synchronous M10K Dispatch & Microcode ROMs
 // Consumes dispatch_op.hex/.mif (1024x89), dispatch_grp.hex/.mif (512x86),
 // and ucode.hex/.mif (512x80) generated directly from microcode/.
 //

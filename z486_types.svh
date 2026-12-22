@@ -19,10 +19,11 @@ localparam int EFL_BIT_NT = 14;
 localparam int EFL_BIT_RF = 16;
 localparam int EFL_BIT_VM = 17;
 localparam int EFL_BIT_AC = 18;
-localparam logic [31:0] EFL_486_MASK = 32'h0007_7FD5;
+localparam int EFL_BIT_ID = 21;
+localparam logic [31:0] EFL_486_MASK = 32'h0027_7FD5;
 localparam logic [31:0] EFL_FIXED    = 32'h0000_0002;
 
-// Segment cache indices
+// Segment cache indices (matches z486x.h & cosim86)
 localparam logic [2:0] ZSEG_ES   = 3'd0;
 localparam logic [2:0] ZSEG_CS   = 3'd1;
 localparam logic [2:0] ZSEG_SS   = 3'd2;
@@ -92,6 +93,7 @@ typedef struct packed {
 } z486_ea_ctl_t;
 
 function automatic z486_ea_ctl_t z486_predecode_ea_ctl(
+    input logic       asz32,
     input logic       has_sib,
     input logic [7:0] sib,
     input logic [1:0] mod,
@@ -101,22 +103,36 @@ function automatic z486_ea_ctl_t z486_predecode_ea_ctl(
     logic [2:0] ix, bs;
     logic       has_bs;
     begin
-        ix     = sib[5:3];
-        bs     = sib[2:0];
-        has_bs = !(mod == 2'd0 && bs == 3'd5);
-        if (has_sib) begin
-            c.sc     = sib[7:6];
-            // 386/z486 SIB scale-to-base (`s2b`) when index==4 routes base onto the single `<< sc` shifter!
-            c.ix_idx = (ix == 3'd4) ? bs : ix;
-            c.ix_en  = (ix != 3'd4) || has_bs;
-            c.bs_idx = bs;
-            c.bs_en  = (ix != 3'd4) && has_bs;
+        if (asz32) begin
+            ix     = sib[5:3];
+            bs     = sib[2:0];
+            has_bs = !(mod == 2'd0 && bs == 3'd5);
+            if (has_sib) begin
+                c.sc     = sib[7:6];
+                // 386/z486 SIB scale-to-base (`s2b`) when index==4 routes base onto the single `<< sc` shifter!
+                c.ix_idx = (ix == 3'd4) ? bs : ix;
+                c.ix_en  = (ix != 3'd4) || has_bs;
+                c.bs_idx = bs;
+                c.bs_en  = (ix != 3'd4) && has_bs;
+            end else begin
+                c.sc     = 2'd0;
+                c.ix_idx = 3'd0;
+                c.ix_en  = 1'b0;
+                c.bs_idx = rm;
+                c.bs_en  = !(mod == 2'd0 && rm == 3'd5);
+            end
         end else begin
-            c.sc     = 2'd0;
-            c.ix_idx = 3'd0;
-            c.ix_en  = 1'b0;
-            c.bs_idx = rm;
-            c.bs_en  = !(mod == 2'd0 && rm == 3'd5);
+            // Unified 16-bit EA predecode into the exact same bs/ix fields (zero duplicate 16b EA path in AG!)
+            c.sc = 2'd0;
+            if (mod == 2'd0 && rm == 3'd6) begin
+                c.bs_en  = 1'b0; c.bs_idx = 3'd0;
+                c.ix_en  = 1'b0; c.ix_idx = 3'd0;
+            end else begin
+                c.bs_en  = (rm != 3'd4) && (rm != 3'd5);
+                c.bs_idx = (rm == 3'd0 || rm == 3'd1 || rm == 3'd7) ? 3'd3 : 3'd5; // BX or BP
+                c.ix_en  = (rm <= 3'd5);
+                c.ix_idx = (rm == 3'd0 || rm == 3'd2 || rm == 3'd4) ? 3'd6 : 3'd7; // SI or DI
+            end
         end
         z486_predecode_ea_ctl = c;
     end

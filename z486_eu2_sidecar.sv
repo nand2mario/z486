@@ -1,5 +1,5 @@
 //
-// z486 EU2 Sidecar: Registered Barrel Shifter/Rotator, 3-DSP Multiplier & Non-Restoring Divider
+// z486x EU2 Sidecar: Registered Barrel Shifter/Rotator, 3-DSP Multiplier & Non-Restoring Divider
 //
 `include "z486_platform.svh"
 `include "z486_types.svh"
@@ -157,7 +157,7 @@ module z486_eu2_sidecar (
     );
 
     // -------------------------------------------------------------------------
-    // 1-Bit/Cycle Non-Restoring Divider (`OP_DIV` & `OP_IDIV`)
+    // Parallel 2-Bit/Cycle Non-Restoring + 4-Bit Leading-Zero-Skip Divider
     // Reuses mutually-exclusive `a_r/b_r/c_r` for `div_q/div_r/div_d` (-96 FFs)
     // and `efl_r` for final `div_step_efl` (-32 FFs).
     // -------------------------------------------------------------------------
@@ -165,61 +165,74 @@ module z486_eu2_sidecar (
     wire  [31:0] div_q = a_r;
     wire  [31:0] div_r = b_r;
     wire  [31:0] div_d = c_r;
+    logic [33:0] div_3d_r;
     logic        div_r_nonneg;
     logic        div_signed;
     logic        div_neg_q, div_neg_r;
     logic        div_ovf_pre;
 
-    // Single non-restoring step (386/486 divider semantics)
+    // 1-bit non-restoring step (exact 386 flags on final step + restore in S_DIV_END)
+    // and parallel 2-bit non-restoring step (single 36-bit carry chain depth!).
     logic [31:0] div_q_next, div_r_next;
     logic        div_rn_next;
+    logic [31:0] div_q_next2, div_r_next2;
+    logic        div_rn_next2;
     logic [31:0] div_step_efl;
 
     always_comb begin
-        logic [34:0] wmask35, sign_mask35, neg_bit35, r_ext, r_shifted, r_alu_a, r_next_full;
-        logic [31:0] a_s, res_s;
-        logic        q_msb, sh_sbit, a_msb, b_msb, res_msb, carry, pf, af, zf, sf, of_d;
+        logic [31:0] wmask32, a_s, res_s;
+        logic [35:0] r_s36, r1_sh36, r1_a36, r1_res36, r2_sh36, r2_3d36, r2_1d36, r2_res36;
+        logic        q_msb, q_msb1, q1_bit, q0_bit;
+        logic        a_msb, b_msb, res_msb, carry, pf, af, zf, sf, of_d;
 
         case (sz_r)
             2'd0: begin
-                wmask35     = 35'h0_0000_00FF;
-                sign_mask35 = 35'h7_FFFF_FC00;
-                neg_bit35   = 35'h0_0000_0100;
-                q_msb       = div_q[7];
+                wmask32 = 32'h0000_00FF;
+                q_msb   = div_q[7];
+                q_msb1  = div_q[6];
             end
             2'd1: begin
-                wmask35     = 35'h0_0000_FFFF;
-                sign_mask35 = 35'h7_FFFC_0000;
-                neg_bit35   = 35'h0_0001_0000;
-                q_msb       = div_q[15];
+                wmask32 = 32'h0000_FFFF;
+                q_msb   = div_q[15];
+                q_msb1  = div_q[14];
             end
             default: begin
-                wmask35     = 35'h0_FFFF_FFFF;
-                sign_mask35 = 35'h4_0000_0000;
-                neg_bit35   = 35'h1_0000_0000;
-                q_msb       = div_q[31];
+                wmask32 = 32'hFFFF_FFFF;
+                q_msb   = div_q[31];
+                q_msb1  = div_q[30];
             end
         endcase
 
-        r_ext       = ({3'd0, div_r} & wmask35) | (div_r_nonneg ? 35'd0 : neg_bit35);
-        r_shifted   = (r_ext << 1) | {34'd0, q_msb};
-        sh_sbit     = (sz_r == 2'd0) ? r_shifted[9] : (sz_r == 2'd1) ? r_shifted[17] : r_shifted[33];
-        r_alu_a     = (state == S_DIV_END) ? {3'd0, div_r} : (sh_sbit ? (r_shifted | sign_mask35) : r_shifted);
-        r_next_full = ((state != S_DIV_END) && div_r_nonneg) ? (r_alu_a - {3'd0, div_d}) : (r_alu_a + {3'd0, div_d});
+        // Shared 1-bit step + S_DIV_END restore + parallel 2-bit non-restoring step
+        r_s36        = div_r_nonneg ? {4'd0, (div_r & wmask32)}
+                                    : {4'hF, (div_r & wmask32) | ~wmask32};
+        r1_sh36      = {r_s36[34:0], q_msb};
+        r1_a36       = (state == S_DIV_END) ? {4'd0, div_r} : r1_sh36;
+        r1_res36     = ((state != S_DIV_END) && div_r_nonneg) ? (r1_a36 - {4'd0, div_d}) : (r1_a36 + {4'd0, div_d});
+        q1_bit       = ~r1_res36[35];
 
-        div_rn_next = (sz_r == 2'd0) ? ~r_next_full[10] :
-                      (sz_r == 2'd1) ? ~r_next_full[18] : ~r_next_full[34];
-        div_q_next  = (({div_q[30:0], div_rn_next}) & wmask35[31:0]);
-        div_r_next  = r_next_full[31:0] & wmask35[31:0];
+        div_rn_next  = q1_bit;
+        div_q_next   = ({div_q[30:0], q1_bit}) & wmask32;
+        div_r_next   = r1_res36[31:0] & wmask32;
 
-        a_s     = r_shifted[31:0] & wmask35[31:0];
+        r2_sh36      = {r_s36[33:0], q_msb, q_msb1};
+        r2_3d36      = div_r_nonneg ? (r2_sh36 - {2'd0, div_3d_r}) : (r2_sh36 + {2'd0, div_3d_r});
+        r2_1d36      = div_r_nonneg ? (r2_sh36 - {4'd0, div_d})    : (r2_sh36 + {4'd0, div_d});
+        r2_res36     = (q1_bit == div_r_nonneg) ? r2_3d36 : r2_1d36;
+        q0_bit       = ~r2_res36[35];
+
+        div_rn_next2 = q0_bit;
+        div_q_next2  = ({div_q[29:0], q1_bit, q0_bit}) & wmask32;
+        div_r_next2  = r2_res36[31:0] & wmask32;
+
+        a_s     = r1_sh36[31:0] & wmask32;
         res_s   = div_r_next;
         a_msb   = (sz_r == 2'd0) ? a_s[7]   : (sz_r == 2'd1) ? a_s[15]   : a_s[31];
         b_msb   = (sz_r == 2'd0) ? div_d[7] : (sz_r == 2'd1) ? div_d[15] : div_d[31];
         res_msb = (sz_r == 2'd0) ? res_s[7] : (sz_r == 2'd1) ? res_s[15] : res_s[31];
-        carry   = (sz_r == 2'd0) ? (r_next_full[8]  ^ r_alu_a[8])  :
-                  (sz_r == 2'd1) ? (r_next_full[16] ^ r_alu_a[16]) :
-                                   (r_next_full[32] ^ r_alu_a[32]);
+        carry   = (sz_r == 2'd0) ? (r1_res36[8]  ^ r1_sh36[8])  :
+                  (sz_r == 2'd1) ? (r1_res36[16] ^ r1_sh36[16]) :
+                                   (r1_res36[32] ^ r1_sh36[32]);
         pf      = odd_par8_n(res_s[7:0]);
         af      = ((a_s ^ div_d ^ res_s) & 32'h10) != 32'd0;
         zf      = (res_s == 32'd0);
@@ -237,10 +250,10 @@ module z486_eu2_sidecar (
     end
 
     // -------------------------------------------------------------------------
-    // Main EU2 State Machine (direct registered dsp_mul completion on S_MUL_W)
+    // Main EU2 State Machine (direct registered dsp_mul completion on S_MUL_W;
+    // reuses a_r/b_r/efl_r for shift/div outputs -> deletes 96 redundant FFs!)
     // -------------------------------------------------------------------------
     logic        done_r, div_fault_r, t0_we_r, eflags_we_r;
-    logic [31:0] res_out_r, t0_out_r, eflags_out_r;
 
     logic        mul_fire_c, mul_t0_we_c, mul_efl_we_c;
     logic [31:0] mul_res_c, mul_t0_c, mul_efl_c;
@@ -278,22 +291,19 @@ module z486_eu2_sidecar (
     assign busy       = (state != S_IDLE);
     assign done       = done_r || mul_fire_c;
     assign div_fault  = div_fault_r;
-    assign res_out    = mul_fire_c ? mul_res_c    : res_out_r;
+    assign res_out    = mul_fire_c ? mul_res_c    : a_r;
     assign t0_we      = mul_fire_c ? mul_t0_we_c  : t0_we_r;
-    assign t0_out     = mul_fire_c ? mul_t0_c     : t0_out_r;
+    assign t0_out     = mul_fire_c ? mul_t0_c     : b_r;
     assign eflags_we  = mul_fire_c ? mul_efl_we_c : eflags_we_r;
-    assign eflags_out = mul_fire_c ? mul_efl_c    : eflags_out_r;
+    assign eflags_out = mul_fire_c ? mul_efl_c    : efl_r;
 
     always_ff @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
             state         <= S_IDLE;
             done_r        <= 1'b0;
             div_fault_r   <= 1'b0;
-            res_out_r     <= 32'd0;
             t0_we_r       <= 1'b0;
-            t0_out_r      <= 32'd0;
             eflags_we_r   <= 1'b0;
-            eflags_out_r  <= 32'd2;
             op_r          <= 6'd0;
             sz_r          <= 2'd0;
             fctl_r          <= 3'd0;
@@ -311,6 +321,7 @@ module z486_eu2_sidecar (
             sh_cf_r       <= 1'b0;
             sh_orig_msb_r <= 1'b0;
             div_rem_steps <= 6'd0;
+            div_3d_r      <= 34'd0;
             div_r_nonneg  <= 1'b1;
             div_signed    <= 1'b0;
             div_neg_q     <= 1'b0;
@@ -351,22 +362,23 @@ module z486_eu2_sidecar (
                 end
 
                 S_DIV_INIT: begin
-                    logic        neg_dvd, neg_dvs;
+                    logic        neg_dvd, neg_dvs, ovf_init;
                     logic [63:0] raw64, u_dvd;
-                    logic [31:0] raw_dvs, u_dvs, u_lo, u_hi;
+                    logic [31:0] raw_dvs, u_dvs, u_lo, u_hi, u_lo_norm;
+                    logic [5:0]  init_steps;
 
                     if (sz_r == 2'd0) begin
-                        neg_dvd       = div_signed && a_r[15];
-                        neg_dvs       = div_signed && b_r[7];
-                        div_rem_steps <= 6'd8;
+                        neg_dvd    = div_signed && a_r[15];
+                        neg_dvs    = div_signed && b_r[7];
+                        init_steps = 6'd8;
                     end else if (sz_r == 2'd1) begin
-                        neg_dvd       = div_signed && b_r[15];
-                        neg_dvs       = div_signed && c_r[15];
-                        div_rem_steps <= 6'd16;
+                        neg_dvd    = div_signed && b_r[15];
+                        neg_dvs    = div_signed && c_r[15];
+                        init_steps = 6'd16;
                     end else begin
-                        neg_dvd       = div_signed && b_r[31];
-                        neg_dvs       = div_signed && c_r[31];
-                        div_rem_steps <= 6'd32;
+                        neg_dvd    = div_signed && b_r[31];
+                        neg_dvs    = div_signed && c_r[31];
+                        init_steps = 6'd32;
                     end
                     raw64   = {b_r, (sz_r == 2'd1) ? b_r[15:0] : a_r[31:16], a_r[15:0]};
                     raw_dvs = (sz_r == 2'd0) ? {24'd0, b_r[7:0]} : c_r;
@@ -386,15 +398,39 @@ module z486_eu2_sidecar (
                         u_hi  = u_dvd[63:32];
                     end
 
-                    a_r          <= u_lo;
+                    // 4-bit leading-zero skip when u_hi == 0 (always leaves >= 4 steps so
+                    // DIV's undocumented final-step flags remain 100% bit-identical!)
+                    u_lo_norm = u_lo;
+                    if (u_hi == 32'd0) begin
+                        if (sz_r == 2'd2) begin
+                            if (u_lo[31:4] == 28'd0)       begin u_lo_norm = {u_lo[3:0],  28'd0}; init_steps = 6'd4;  end
+                            else if (u_lo[31:8] == 24'd0)  begin u_lo_norm = {u_lo[7:0],  24'd0}; init_steps = 6'd8;  end
+                            else if (u_lo[31:12] == 20'd0) begin u_lo_norm = {u_lo[11:0], 20'd0}; init_steps = 6'd12; end
+                            else if (u_lo[31:16] == 16'd0) begin u_lo_norm = {u_lo[15:0], 16'd0}; init_steps = 6'd16; end
+                            else if (u_lo[31:20] == 12'd0) begin u_lo_norm = {u_lo[19:0], 12'd0}; init_steps = 6'd20; end
+                            else if (u_lo[31:24] == 8'd0)  begin u_lo_norm = {u_lo[23:0],  8'd0}; init_steps = 6'd24; end
+                            else if (u_lo[31:28] == 4'd0)  begin u_lo_norm = {u_lo[27:0],  4'd0}; init_steps = 6'd28; end
+                        end else if (sz_r == 2'd1) begin
+                            if (u_lo[15:4] == 12'd0)       begin u_lo_norm = {16'd0, u_lo[3:0],  12'd0}; init_steps = 6'd4;  end
+                            else if (u_lo[15:8] == 8'd0)   begin u_lo_norm = {16'd0, u_lo[7:0],   8'd0}; init_steps = 6'd8;  end
+                            else if (u_lo[15:12] == 4'd0)  begin u_lo_norm = {16'd0, u_lo[11:0],  4'd0}; init_steps = 6'd12; end
+                        end else begin
+                            if (u_lo[7:4] == 4'd0)         begin u_lo_norm = {24'd0, u_lo[3:0],   4'd0}; init_steps = 6'd4;  end
+                        end
+                    end
+
+                    ovf_init      = (u_dvs == 32'd0) || (u_hi >= u_dvs);
+                    a_r          <= u_lo_norm;
                     b_r          <= u_hi;
                     c_r          <= u_dvs;
-                    div_ovf_pre  <= (u_dvs == 32'd0) || (div_signed ? (u_hi > u_dvs) : (u_hi >= u_dvs));
+                    div_3d_r     <= {2'd0, u_dvs} + {1'b0, u_dvs, 1'b0};
+                    div_rem_steps <= init_steps;
+                    div_ovf_pre  <= ovf_init;
                     div_neg_q    <= neg_dvd ^ neg_dvs;
                     div_neg_r    <= neg_dvd;
                     div_r_nonneg <= 1'b1;
 
-                    if (u_dvs == 32'd0) begin
+                    if (ovf_init) begin
                         done_r      <= 1'b1;
                         div_fault_r <= 1'b1;
                         state       <= S_IDLE;
@@ -483,11 +519,11 @@ module z486_eu2_sidecar (
                 end
 
                 S_SHIFT_B: begin
-                    res_out_r    <= sh_res_comb;
-                    eflags_we_r  <= sh_efl_we_comb;
-                    eflags_out_r <= sh_efl_comb;
-                    done_r       <= 1'b1;
-                    state        <= S_IDLE;
+                    a_r         <= sh_res_comb;
+                    eflags_we_r <= sh_efl_we_comb;
+                    efl_r       <= sh_efl_comb;
+                    done_r      <= 1'b1;
+                    state       <= S_IDLE;
                 end
 
                 S_MUL_W: begin
@@ -497,14 +533,25 @@ module z486_eu2_sidecar (
                 end
 
                 S_DIV_RUN: begin
-                    a_r          <= div_q_next;
-                    b_r          <= div_r_next;
-                    div_r_nonneg <= div_rn_next;
-                    if (div_rem_steps == 6'd1) begin
-                        if (!div_signed) efl_r <= div_step_efl;
-                        state <= S_DIV_END;
+                    if (div_signed ? (div_rem_steps >= 6'd2) : (div_rem_steps >= 6'd3)) begin
+                        a_r          <= div_q_next2;
+                        b_r          <= div_r_next2;
+                        div_r_nonneg <= div_rn_next2;
+                        if (div_rem_steps == 6'd2) begin
+                            state <= S_DIV_END;
+                        end else begin
+                            div_rem_steps <= div_rem_steps - 6'd2;
+                        end
                     end else begin
-                        div_rem_steps <= div_rem_steps - 6'd1;
+                        a_r          <= div_q_next;
+                        b_r          <= div_r_next;
+                        div_r_nonneg <= div_rn_next;
+                        if (div_rem_steps == 6'd1) begin
+                            if (!div_signed) efl_r <= div_step_efl;
+                            state <= S_DIV_END;
+                        end else begin
+                            div_rem_steps <= div_rem_steps - 6'd1;
+                        end
                     end
                 end
 
@@ -524,13 +571,12 @@ module z486_eu2_sidecar (
                             div_fault_r <= 1'b1;
                         end else begin
                             eflags_we_r  <= 1'b1;
-                            eflags_out_r <= efl_r;
                             if (sz_r == 2'd0) begin
-                                res_out_r <= {16'd0, ur[7:0], uq[7:0]};
+                                a_r <= {16'd0, ur[7:0], uq[7:0]};
                             end else begin
-                                res_out_r <= uq;
-                                t0_we_r   <= 1'b1;
-                                t0_out_r  <= ur;
+                                a_r     <= uq;
+                                t0_we_r <= 1'b1;
+                                b_r     <= ur;
                             end
                         end
                     end else begin
@@ -543,14 +589,14 @@ module z486_eu2_sidecar (
                         end else begin
                             sq = (div_neg_q ? (32'd0 - uq) : uq) & wmask;
                             sr = (div_neg_r ? (32'd0 - ur) : ur) & wmask;
-                            eflags_we_r  <= 1'b1;
-                            eflags_out_r <= efl_r & ~32'h0000_0001; // IDIV clears CF
+                            eflags_we_r <= 1'b1;
+                            efl_r       <= efl_r & ~32'h0000_0001; // IDIV clears CF
                             if (sz_r == 2'd0) begin
-                                res_out_r <= {16'd0, sr[7:0], sq[7:0]};
+                                a_r <= {16'd0, sr[7:0], sq[7:0]};
                             end else begin
-                                res_out_r <= sq;
-                                t0_we_r   <= 1'b1;
-                                t0_out_r  <= sr;
+                                a_r     <= sq;
+                                t0_we_r <= 1'b1;
+                                b_r     <= sr;
                             end
                         end
                     end

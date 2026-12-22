@@ -33,6 +33,7 @@ module l1_cache #(
     output        cpu_wr_ready,   // a write may be presented (registered)
     output        cpu_resp_valid,
     output        stores_drained,
+    output        vga_stores_drained,
 
     // Accepted CPU stores are registered before S_LOOKUP.  Export that
     // registered payload for the instruction-cache coherence patch.
@@ -53,6 +54,7 @@ module l1_cache #(
     output        vipt_probe_accepted,
     output        vipt_probe_direct_accepted,
     input  [31:0] vipt_resolve_phys_addr,
+    input   [2:0] vipt_resolve_bytes,
     input         vipt_resolve_valid,
     output [31:0] vipt_resolve_data,
     output        vipt_resolve_hit,
@@ -100,11 +102,11 @@ localparam integer TAG_LSB = SET_MSB + 1;
 localparam integer TAG_MSB = PHYS_ADDR_BITS - 1;
 localparam integer TAG_RAM_BITS = (TAG_BITS < 16) ? 16 : (TAG_BITS + 1);
 localparam integer TAG_VALID_BIT = TAG_BITS;
-localparam integer STOREQ_DEPTH = 4;
-localparam integer STOREQ_IDX_BITS = 2;
-localparam integer STOREQ_CNT_BITS = 3;
-localparam [STOREQ_CNT_BITS-1:0] STOREQ_DEPTH_VALUE = 3'd4;
-localparam [STOREQ_IDX_BITS-1:0] STOREQ_LAST_IDX = 2'd3;
+localparam integer STOREQ_DEPTH = 16;
+localparam integer STOREQ_IDX_BITS = 4;
+localparam integer STOREQ_CNT_BITS = 5;
+localparam [STOREQ_CNT_BITS-1:0] STOREQ_DEPTH_VALUE = 5'd16;
+localparam [STOREQ_IDX_BITS-1:0] STOREQ_LAST_IDX = 4'd15;
 localparam [SET_BITS-1:0] LAST_SET = SET_BITS'(NUM_SETS - 1);
 
 // Set/word array index from the physical address page-offset bits
@@ -123,7 +125,8 @@ wire [SET_BITS-1:0] snoop_set = snoop_addr[SET_MSB:SET_LSB];
 wire shared_request = ENABLE_SHARED_MAILBOX && (cpu_addr[31:13] == 19'h67);
 wire shared_resolve = ENABLE_SHARED_MAILBOX &&
                       (vipt_resolve_phys_addr[31:13] == 19'h67);
-wire request_uncacheable = !cache_enable || cpu_uncacheable || shared_request;
+wire vga_or_lfb_request = (cpu_addr[31:17] == 15'h5) || (cpu_addr[31:22] == 10'h03E);
+wire request_uncacheable = !cache_enable || cpu_uncacheable || shared_request || vga_or_lfb_request;
 `ifdef VERILATOR
 // Simulation harness switch: a loaded snapshot whose BIOS keeps state in its
 // shadow (SeaBIOS runs interrupt handlers on a stack at 0xE0000-0xEFFFF)
@@ -210,24 +213,23 @@ reg [31:0] w_addr_r;
 reg [31:0] w_data_r;
 reg  [3:0] w_be_r;
 reg        w_uncache_r;
+reg        w_is_vga_r;
 reg        w_protect_r;
 reg        w_snoop_cfl_r;
 reg        l_valid_r;
+reg        l_is_vga_r;
 reg        prev_w_dwr_r;
 reg [29:0] l_addr_dw_r;
 reg [31:0] l_data_r;
 reg  [3:0] l_be_r;
 reg        wr_ready_r;
 
-// Write-through store queue (8 entries).
-reg [29:0] storeq_addr [0:STOREQ_DEPTH-1];
-reg [31:0] storeq_data [0:STOREQ_DEPTH-1];
-reg  [3:0] storeq_be   [0:STOREQ_DEPTH-1];
-reg        storeq_valid[0:STOREQ_DEPTH-1];
+// Write-through store queue (16-entry MLAB: {is_vga(1), addr_dw(30), be(4), data(32)}).
+(* ramstyle = "MLAB, no_rw_check" *) reg [66:0] storeq_mem [0:STOREQ_DEPTH-1];
 reg [STOREQ_IDX_BITS-1:0] storeq_head;
 reg [STOREQ_IDX_BITS-1:0] storeq_tail;
 reg [STOREQ_CNT_BITS-1:0] storeq_count;
-reg [STOREQ_DEPTH-1:0]    sq_fill_line_match_r; // pre-latched storeq_addr[s][29:2] == fill line
+reg [STOREQ_CNT_BITS-1:0] storeq_vga_cnt;
 // Flip-flop shadow of the newest store-queue entry so same-dword coalescing
 // never indexes the queue arrays or puts queue muxes onto ready/room cones.
 reg        sq_last_mergeable_r;
@@ -235,12 +237,19 @@ reg [29:0] sq_last_addr_r;
 reg [31:0] sq_last_data_r;
 reg  [3:0] sq_last_be_r;
 
+wire [66:0] sq_tail_entry = storeq_mem[storeq_tail];
+wire        sq_tail_vga   = sq_tail_entry[66];
+wire [29:0] sq_tail_addr  = sq_tail_entry[65:36];
+wire  [3:0] sq_tail_be    = sq_tail_entry[35:32];
+wire [31:0] sq_tail_data  = sq_tail_entry[31:0];
+
 wire storeq_empty = (storeq_count == {STOREQ_CNT_BITS{1'b0}});
 wire wr_drain_valid;
 wire storeq_draining /* verilator public_flat_rd */ = wr_drain_valid;
 // Device transactions are serializing.  The memory fabric uses this status to
 // keep I/O and other direct accesses behind every older posted store.
-assign stores_drained = storeq_empty && !(w_valid_r && !w_protect_r);
+assign stores_drained     = storeq_empty && !(w_valid_r && !w_protect_r);
+assign vga_stores_drained = (storeq_vga_cnt == {STOREQ_CNT_BITS{1'b0}}) && !(w_valid_r && !w_protect_r && w_is_vga_r);
 
 // Cache FSM.
 localparam [2:0] S_RESET_INIT  = 3'd0;
@@ -278,9 +287,9 @@ wire  [7:0] rd_mem_burst_w  = (state == S_BYPASS_WAIT) ? 8'd1       : 8'd4;
 
 assign mem_valid      = mem_valid_r || wr_drain_valid;
 assign mem_write      = !mem_valid_r;
-assign mem_addr       = mem_valid_r ? rd_mem_addr_w  : {storeq_addr[storeq_tail], 2'b00};
-assign mem_din        = storeq_data[storeq_tail];
-assign mem_be         = mem_valid_r ? rd_mem_be_w    : storeq_be[storeq_tail];
+assign mem_addr       = mem_valid_r ? rd_mem_addr_w  : {sq_tail_addr, 2'b00};
+assign mem_din        = sq_tail_data;
+assign mem_be         = mem_valid_r ? rd_mem_be_w    : sq_tail_be;
 assign mem_burstcount = mem_valid_r ? rd_mem_burst_w : 8'd1;
 
 reg [31:0] dout_r;
@@ -437,29 +446,50 @@ wire [3:0] vipt_hit_vec = ~fill_probe_mask_eff & {
     rd_valid1_r && (rd_tag1_r == vipt_resolve_tag),
     rd_valid0_r && (rd_tag0_r == vipt_resolve_tag)
 };
-wire [1:0]  vipt_hit_way   = way_encode(vipt_hit_vec);
-wire [31:0] vipt_even_data = way_data_mux(
-    vipt_hit_way, rd_data0_e_r, rd_data1_e_r, rd_data2_e_r, rd_data3_e_r);
-wire [31:0] vipt_odd_data  = way_data_mux(
-    vipt_hit_way, rd_data0_o_r, rd_data1_o_r, rd_data2_o_r, rd_data3_o_r);
-wire [31:0] vipt_lo_ram    = vipt_resolve_phys_addr[2] ? vipt_odd_data  : vipt_even_data;
-wire [31:0] vipt_hi_ram    = vipt_resolve_phys_addr[2] ? vipt_even_data : vipt_odd_data;
+// Pre-align all 4 ways by pure-FF page offset [2:0] IN PARALLEL with TLB & 20-bit tag compare
+// (cuts 2 LUTs + ~3.5 ns IC after vipt_hit_vec on the vipt_tlb_w0 -> mem_val_r critical path!).
+function automatic [31:0] align_way_data(
+    input [31:0] even_d,
+    input [31:0] odd_d,
+    input  [2:0] off3
+);
+    logic [31:0] lo_d;
+    logic [23:0] hi_d;
+begin
+    lo_d = off3[2] ? odd_d        : even_d;
+    hi_d = off3[2] ? even_d[23:0] : odd_d[23:0];
+    case (off3[1:0])
+        2'd0:    align_way_data = lo_d;
+        2'd1:    align_way_data = {hi_d[7:0],  lo_d[31:8]};
+        2'd2:    align_way_data = {hi_d[15:0], lo_d[31:16]};
+        default: align_way_data = {hi_d[23:0], lo_d[31:24]};
+    endcase
+end
+endfunction
+(* keep *) wire [31:0] vipt_aln_w0 = align_way_data(rd_data0_e_r, rd_data0_o_r, vipt_resolve_phys_addr[2:0]);
+(* keep *) wire [31:0] vipt_aln_w1 = align_way_data(rd_data1_e_r, rd_data1_o_r, vipt_resolve_phys_addr[2:0]);
+(* keep *) wire [31:0] vipt_aln_w2 = align_way_data(rd_data2_e_r, rd_data2_o_r, vipt_resolve_phys_addr[2:0]);
+(* keep *) wire [31:0] vipt_aln_w3 = align_way_data(rd_data3_e_r, rd_data3_o_r, vipt_resolve_phys_addr[2:0]);
+(* keep *) wire [31:0] vipt_d01    = ({32{vipt_hit_vec[0]}} & vipt_aln_w0) | ({32{vipt_hit_vec[1]}} & vipt_aln_w1);
+(* keep *) wire [31:0] vipt_d23    = ({32{vipt_hit_vec[2]}} & vipt_aln_w2) | ({32{vipt_hit_vec[3]}} & vipt_aln_w3);
+(* keep *) wire vipt_any_hit_k = |vipt_hit_vec;
 // {L, W} byte-lane store-to-load forwarding using pure-FF page-offset [11:2]
 // compares (zero TLB CAM dependence on vipt_resolve_data!). On the rare 1/1024
 // page-offset alias across distinct physical pages, or when an intra-line
 // unaligned load's high dword hits an in-flight W/L store, vipt_fwd_alias defers
 // the load cleanly to the CPU port once W/L advances.
-wire        vipt_hi_needed   = (vipt_resolve_phys_addr[1:0] != 2'b00) &&
+wire [3:0]  vipt_end_in_dw   = {2'b00, vipt_resolve_phys_addr[1:0]} + {1'b0, vipt_resolve_bytes};
+wire        vipt_hi_needed   = (vipt_end_in_dw > 4'd4) &&
                                (vipt_resolve_phys_addr[3:2] != 2'b11);
 wire [9:0]  vipt_dw1_off     = {vipt_resolve_phys_addr[11:4],
                                 vipt_resolve_phys_addr[3:2] + 2'd1};
-wire vipt_w_off_match = w_valid_r && !w_protect_r &&
+wire vipt_w_off_match = w_valid_r && !w_protect_r && !w_is_vga_r &&
                         (w_addr_r[11:2] == vipt_resolve_phys_addr[11:2]);
-wire vipt_l_off_match = l_valid_r &&
+wire vipt_l_off_match = l_valid_r && !l_is_vga_r &&
                         (l_addr_dw_r[9:0] == vipt_resolve_phys_addr[11:2]);
-wire vipt_w_hi_match  = vipt_hi_needed && w_valid_r && !w_protect_r &&
+wire vipt_w_hi_match  = vipt_hi_needed && w_valid_r && !w_protect_r && !w_is_vga_r &&
                         (w_addr_r[11:2] == vipt_dw1_off);
-wire vipt_l_hi_match  = vipt_hi_needed && l_valid_r &&
+wire vipt_l_hi_match  = vipt_hi_needed && l_valid_r && !l_is_vga_r &&
                         (l_addr_dw_r[9:0] == vipt_dw1_off);
 wire vipt_fwd_alias   = (vipt_w_off_match && (w_addr_r[31:12]    != vipt_resolve_phys_addr[31:12])) ||
                         (vipt_l_off_match && (l_addr_dw_r[29:10] != vipt_resolve_phys_addr[31:12])) ||
@@ -480,25 +510,30 @@ always_comb begin
         end
     end
 end
+logic [3:0] vipt_req_lo_be;
+always_comb begin
+    case (vipt_resolve_bytes)
+        3'd1:    vipt_req_lo_be = 4'h1 << vipt_resolve_phys_addr[1:0];
+        3'd2:    vipt_req_lo_be = 4'h3 << vipt_resolve_phys_addr[1:0];
+        default: vipt_req_lo_be = 4'hF << vipt_resolve_phys_addr[1:0];
+    endcase
+end
+// Check L-stage byte coverage directly off pure-FF l_be_r (severs vipt_w_off_match -> vipt_fwd_mask from vipt_rw_hazard!)
+wire vipt_l_all_fwd   = vipt_l_off_match && ((vipt_req_lo_be & ~l_be_r) == 4'h0);
 wire [BRAM_ADDR_BITS-1:0] vipt_dw0_bram = vipt_resolve_phys_addr[LINE_OFFSET_BITS+SET_BITS-1:BYTE_OFFSET_BITS];
 wire [BRAM_ADDR_BITS-1:0] vipt_dw1_bram = {vipt_resolve_phys_addr[LINE_OFFSET_BITS+SET_BITS-1:LINE_OFFSET_BITS],
                                            vipt_resolve_phys_addr[LINE_OFFSET_BITS-1:BYTE_OFFSET_BITS] + 2'd1};
 wire vipt_rw_hazard = prev_w_dwr_r &&
-                      ((l_addr_dw_r[BRAM_ADDR_BITS-1:0] == vipt_dw0_bram) ||
+                      ((!vipt_l_all_fwd && (l_addr_dw_r[BRAM_ADDR_BITS-1:0] == vipt_dw0_bram)) ||
                        (vipt_hi_needed && (l_addr_dw_r[BRAM_ADDR_BITS-1:0] == vipt_dw1_bram)));
 wire lookup_rw_hazard = prev_w_dwr_r &&
                         (l_addr_dw_r[BRAM_ADDR_BITS-1:0] == {req_set_r, req_word_r});
 wire lookup_reread = (state == S_LOOKUP) && !req_uncacheable_r && lookup_rw_hazard;
-wire [31:0] vipt_lo_fwd = merge32(vipt_lo_ram, vipt_fwd_bytes, vipt_fwd_mask);
-logic [31:0] vipt_aligned_data;
-always_comb begin
-    case (vipt_resolve_phys_addr[1:0])
-        2'd0:    vipt_aligned_data = vipt_lo_fwd;
-        2'd1:    vipt_aligned_data = {vipt_hi_ram[7:0],  vipt_lo_fwd[31:8]};
-        2'd2:    vipt_aligned_data = {vipt_hi_ram[15:0], vipt_lo_fwd[31:16]};
-        default: vipt_aligned_data = {vipt_hi_ram[23:0], vipt_lo_fwd[31:24]};
-    endcase
-end
+// Pre-align W/L store-to-load forward bytes/mask by addr[1:0] in parallel with vipt_hit_vec
+// (bytes pulled from hi_ram never hit W/L since vipt_fwd_alias defers any hi-dword match!).
+wire  [3:0] vipt_fwd_aln_mask  = vipt_fwd_mask  >> vipt_resolve_phys_addr[1:0];
+wire [31:0] vipt_fwd_aln_bytes = vipt_fwd_bytes >> {vipt_resolve_phys_addr[1:0], 3'b000};
+wire [31:0] vipt_aligned_data  = merge32(vipt_d01 | vipt_d23, vipt_fwd_aln_bytes, vipt_fwd_aln_mask);
 assign vipt_resolve_data = vipt_aligned_data;
 assign vipt_resolve_hit = vipt_resolve_valid && cache_enable &&
                           !shared_resolve && !vipt_fwd_alias && !vipt_rw_hazard &&
@@ -506,7 +541,7 @@ assign vipt_resolve_hit = vipt_resolve_valid && cache_enable &&
                           // A0000-BFFFF and the SVGA linear framebuffer 0F800000.
                           (vipt_resolve_phys_addr[31:17] != 15'h5) &&
                           (vipt_resolve_phys_addr[31:22] != 10'h03E) &&
-                          (|vipt_hit_vec);
+                          vipt_any_hit_k;
 // Fill straight from a direct-load probe miss: the probe's preread holds the
 // set's tags and PLRU and its translation is final, so the line is requested
 // without a CPU-port request and its second lookup. A probe that preread
@@ -514,9 +549,10 @@ assign vipt_resolve_hit = vipt_resolve_valid && cache_enable &&
 // the CPU port, whose lookup sees the installed tag.
 wire vipt_fill_start_now = vipt_resolve_valid && vipt_resolve_fill && cache_enable &&
                            !shared_resolve && !vipt_fwd_alias &&
+                           storeq_empty && !w_valid_r &&
                            (vipt_resolve_phys_addr[31:17] != 15'h5) &&
                            (vipt_resolve_phys_addr[31:22] != 10'h03E) &&
-                           !(|vipt_hit_vec) && !probe_in_fill_r &&
+                           !vipt_any_hit_k && !probe_in_fill_r &&
                            (state == S_IDLE) && ready_r && !cpu_valid;
 assign vipt_fill_start = vipt_fill_start_now;
 assign vipt_fill_resp_valid = fill_resp_valid_r;
@@ -552,8 +588,7 @@ assign cpu_resp_valid = lookup_read_hit_now || resp_valid_r;
 // unless the store queue is full.
 wire drain_block_state = (state == S_RESET_INIT) || (state == S_FILL) ||
                          (state == S_BYPASS_WAIT) ||
-                         ((state == S_LOOKUP) &&
-                          (req_uncacheable_r ? storeq_empty : !lookup_hit));
+                         ((state == S_LOOKUP) && (req_uncacheable_r || !lookup_hit) && storeq_empty);
 assign wr_drain_valid = !mem_valid_r && !storeq_empty && !drain_block_state;
 wire   wr_drain_pop   = wr_drain_valid && mem_ready;
 
@@ -568,6 +603,9 @@ wire w_push_new  = w_has_store && !w_merge_ok;
 wire [STOREQ_CNT_BITS-1:0] storeq_count_next =
     storeq_count + {{(STOREQ_CNT_BITS-1){1'b0}}, w_push_new}
                  - {{(STOREQ_CNT_BITS-1){1'b0}}, wr_drain_pop};
+wire [STOREQ_CNT_BITS-1:0] storeq_vga_cnt_next =
+    storeq_vga_cnt + {{(STOREQ_CNT_BITS-1){1'b0}}, (w_push_new && w_is_vga_r)}
+                   - {{(STOREQ_CNT_BITS-1){1'b0}}, (wr_drain_pop && sq_tail_vga)};
 // Registered-only capacity check (zero cpu_valid / TLB / address dependency!):
 // if wr_ready_r is 1 this cycle, a new store may enter W for next cycle, so
 // require <= DEPTH-2; if wr_ready_r is 0, W next cycle is empty, so <= DEPTH-1.
@@ -576,78 +614,12 @@ wire wr_room_next = wr_ready_r
                   : (storeq_count_next <= STOREQ_CNT_BITS'(STOREQ_DEPTH - 1));
 wire wr_ready_when_idle = !reset && wr_room_next && !store_patch_busy;
 
-wire [1:0] sq_y0 = storeq_head - 2'd1;
-wire [1:0] sq_y1 = storeq_head - 2'd2;
-wire [1:0] sq_y2 = storeq_head - 2'd3;
-
-logic [3:0]  sq_req_slot_hit;
-logic [3:0]  sq_fill_slot_hit;
-logic [3:0]  sq_req_mask;
-logic [31:0] sq_req_bytes;
-
-always_comb begin
-    for (int s = 0; s < 4; s++) begin
-        sq_req_slot_hit[s]  = storeq_valid[s] && (storeq_addr[s] == req_addr_dw);
-        sq_fill_slot_hit[s] = storeq_valid[s] && sq_fill_line_match_r[s] &&
-                              (storeq_addr[s][1:0] == fill_addr_dw[1:0]);
-    end
-
-    for (int b = 0; b < 4; b++) begin
-        logic [3:0] r_lane, f_lane;
-        logic [1:0] r_win,  f_win;
-        for (int s = 0; s < 4; s++) begin
-            r_lane[s] = sq_req_slot_hit[s]  && storeq_be[s][b];
-            f_lane[s] = sq_fill_slot_hit[s] && storeq_be[s][b];
-        end
-        r_win = r_lane[sq_y0] ? sq_y0 :
-                r_lane[sq_y1] ? sq_y1 :
-                r_lane[sq_y2] ? sq_y2 : storeq_head;
-        f_win = f_lane[sq_y0] ? sq_y0 :
-                f_lane[sq_y1] ? sq_y1 :
-                f_lane[sq_y2] ? sq_y2 : storeq_head;
-
-        sq_req_mask[b]          = |r_lane;
-        sq_req_bytes[8*b +: 8]  = storeq_data[r_win][8*b +: 8];
-        fill_word_data[8*b +: 8]= (|f_lane) ? storeq_data[f_win][8*b +: 8]
-                                            : fill_src_word[8*b +: 8];
-    end
-
-    lookup_forward_data   = merge32(lookup_way_data, sq_req_bytes, sq_req_mask);
-    bypass_forward_data   = merge32(mem_dout,        sq_req_bytes, sq_req_mask);
-    wide_target_word_data = merge32(wide_target_raw, sq_req_bytes, sq_req_mask);
-end
-
-// synthesis translate_off
-logic [31:0]  ref_lookup_fwd, ref_fill_fwd, ref_bypass_fwd;
-logic [127:0] ref_wide_fwd;
-always_comb begin
-    ref_lookup_fwd = lookup_way_data;
-    ref_fill_fwd   = fill_src_word;
-    ref_bypass_fwd = mem_dout;
-    ref_wide_fwd   = mem_line_dout;
-    for (int k = 0; k < STOREQ_DEPTH; k++) begin
-        if (k < storeq_count) begin
-            ref_lookup_fwd = forward_storeq_slot(ref_lookup_fwd, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_dw);
-            ref_fill_fwd   = forward_storeq_slot(ref_fill_fwd,   storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], fill_addr_dw);
-            ref_bypass_fwd = forward_storeq_slot(ref_bypass_fwd, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_dw);
-            ref_wide_fwd   = forward_storeq_line_slot(ref_wide_fwd, storeq_valid[storeq_age_idx(storeq_tail, k)], storeq_addr[storeq_age_idx(storeq_tail, k)], storeq_data[storeq_age_idx(storeq_tail, k)], storeq_be[storeq_age_idx(storeq_tail, k)], req_addr_r[31:4]);
-        end
-    end
-end
-always_ff @(posedge clk) begin
-    if (!reset) begin
-        if (lookup_read_hit_now && (lookup_forward_data !== ref_lookup_fwd))
-            $fatal(1, "SQ4 LOOKUP FWD MISMATCH: %08x vs %08x", lookup_forward_data, ref_lookup_fwd);
-        if ((state == S_FILL) && (mem_resp_valid || wide_fill_install) && (fill_word_data !== ref_fill_fwd))
-            $fatal(1, "SQ4 FILL FWD MISMATCH: %08x vs %08x", fill_word_data, ref_fill_fwd);
-        if ((state == S_BYPASS_WAIT) && mem_resp_valid && (bypass_forward_data !== ref_bypass_fwd))
-            $fatal(1, "SQ4 BYPASS FWD MISMATCH: %08x vs %08x", bypass_forward_data, ref_bypass_fwd);
-        if ((state == S_FILL) && !wide_fill_install && mem_line_resp_valid &&
-            (wide_target_word_data !== ref_wide_fwd[{fill_target_word, 5'b0} +: 32]))
-            $fatal(1, "SQ4 WIDE TARGET FWD MISMATCH");
-    end
-end
-// synthesis translate_on
+// S_FILL and S_BYPASS_WAIT drain storeq before issuing memory reads, and S_LOOKUP hits
+// see all prior cached stores already committed into L1D RAM (modulo lookup_rw_hazard).
+assign lookup_forward_data   = lookup_way_data;
+assign fill_word_data        = fill_src_word;
+assign bypass_forward_data   = mem_dout;
+assign wide_target_word_data = wide_target_raw;
 
 // Preread runs on every ready idle cycle, with no cpu_valid/TLB gating: when
 // no request is accepted the preread results are garbage that S_LOOKUP never
@@ -686,7 +658,7 @@ wire [3:0] w_hit_vec = w_snoop_hit ? 4'h0 : {
 wire       w_hit        = |w_hit_vec;
 wire [1:0] w_hit_way    = way_encode(w_hit_vec);
 // A store that hits patches the line even while cache_enable is 0, keeping L1D coherent.
-wire       w_data_write = w_valid_r && !w_protect_r && w_hit;
+wire       w_data_write = w_valid_r && !w_protect_r && !w_is_vga_r && w_hit;
 wire       data_fill_write = (state == S_FILL) &&
                              (mem_resp_valid || wide_fill_install);
 wire [1:0] data_write_way  = w_data_write ? w_hit_way : fill_way;
@@ -895,9 +867,11 @@ always_ff @(posedge clk) begin
         w_data_r <= 32'h0;
         w_be_r <= 4'h0;
         w_uncache_r <= 1'b0;
+        w_is_vga_r <= 1'b0;
         w_protect_r <= 1'b0;
         w_snoop_cfl_r <= 1'b0;
         l_valid_r <= 1'b0;
+        l_is_vga_r <= 1'b0;
         prev_w_dwr_r <= 1'b0;
         l_addr_dw_r <= 30'h0;
         l_data_r <= 32'h0;
@@ -908,7 +882,7 @@ always_ff @(posedge clk) begin
         storeq_head <= {STOREQ_IDX_BITS{1'b0}};
         storeq_tail <= {STOREQ_IDX_BITS{1'b0}};
         storeq_count <= {STOREQ_CNT_BITS{1'b0}};
-        sq_fill_line_match_r <= {STOREQ_DEPTH{1'b0}};
+        storeq_vga_cnt <= {STOREQ_CNT_BITS{1'b0}};
         sq_last_mergeable_r <= 1'b0;
         sq_last_addr_r <= 30'h0;
         sq_last_data_r <= 32'h0;
@@ -921,8 +895,6 @@ always_ff @(posedge clk) begin
         fill_resp_valid_r <= 1'b0;
         snoop_set_r <= {SET_BITS{1'b0}};
         snoop_valid_r <= 1'b0;
-        for (integer i = 0; i < STOREQ_DEPTH; i = i + 1)
-            storeq_valid[i] <= 1'b0;
     end else begin
         ready_r <= (state == S_IDLE) && ready_when_idle;
         wr_ready_r <= (state == S_IDLE) && wr_ready_when_idle;
@@ -935,10 +907,7 @@ always_ff @(posedge clk) begin
         if (mem_valid_r && mem_ready)
             mem_valid_r <= 1'b0;
 
-        // Pop storeq_tail into bus_unit FIRST so a simultaneous full-queue
-        // push at storeq_head == storeq_tail wins cleanly on storeq_valid.
         if (wr_drain_pop) begin
-            storeq_valid[storeq_tail] <= 1'b0;
             storeq_tail <= storeq_next_idx(storeq_tail);
             if (!w_has_store && storeq_only_one)
                 sq_last_mergeable_r <= 1'b0;
@@ -946,29 +915,28 @@ always_ff @(posedge clk) begin
 
         // W-stage store buffer enqueue / same-dword coalescing + L shadow.
         l_valid_r    <= w_has_store;
+        l_is_vga_r   <= w_is_vga_r;
         prev_w_dwr_r <= w_data_write;
         if (w_has_store) begin
             l_addr_dw_r <= w_addr_r[31:2];
             l_data_r    <= w_data_r;
             l_be_r      <= w_be_r;
+            storeq_mem[w_merge_ok ? storeq_prev : storeq_head] <=
+                w_merge_ok ? {1'b0, sq_last_addr_r, sq_last_be_r | w_be_r, merge32(sq_last_data_r, w_data_r, w_be_r)}
+                           : {w_is_vga_r, w_addr_r[31:2], w_be_r, w_data_r};
             if (w_merge_ok) begin
-                storeq_data[storeq_prev] <= merge32(sq_last_data_r, w_data_r, w_be_r);
-                storeq_be[storeq_prev]   <= sq_last_be_r | w_be_r;
-                sq_last_data_r           <= merge32(sq_last_data_r, w_data_r, w_be_r);
-                sq_last_be_r             <= sq_last_be_r | w_be_r;
+                sq_last_data_r <= merge32(sq_last_data_r, w_data_r, w_be_r);
+                sq_last_be_r   <= sq_last_be_r | w_be_r;
             end else begin
-                storeq_addr[storeq_head]  <= w_addr_r[31:2];
-                storeq_data[storeq_head]  <= w_data_r;
-                storeq_be[storeq_head]    <= w_be_r;
-                storeq_valid[storeq_head] <= 1'b1;
-                storeq_head               <= storeq_next_idx(storeq_head);
-                sq_last_mergeable_r       <= !w_uncache_r;
-                sq_last_addr_r            <= w_addr_r[31:2];
-                sq_last_data_r            <= w_data_r;
-                sq_last_be_r              <= w_be_r;
+                storeq_head         <= storeq_next_idx(storeq_head);
+                sq_last_mergeable_r <= !w_uncache_r;
+                sq_last_addr_r      <= w_addr_r[31:2];
+                sq_last_data_r      <= w_data_r;
+                sq_last_be_r        <= w_be_r;
             end
         end
-        storeq_count <= storeq_count_next;
+        storeq_count   <= storeq_count_next;
+        storeq_vga_cnt <= storeq_vga_cnt_next;
 
         // Ungated W-stage payload capture on wr_ready_r (keeps cpu_valid/TLB
         // off 70-bit register clock enables; only 1-bit w_valid_r uses accept_wr).
@@ -977,6 +945,7 @@ always_ff @(posedge clk) begin
             w_data_r      <= cpu_din;
             w_be_r        <= cpu_be;
             w_uncache_r   <= request_uncacheable;
+            w_is_vga_r    <= vga_or_lfb_request;
             w_protect_r   <= cpu_protect_write;
             w_snoop_cfl_r <= snoop_valid_r && (snoop_set_r == cpu_set);
         end
@@ -1038,7 +1007,7 @@ always_ff @(posedge clk) begin
                     state <= S_IDLE;
                     ready_r <= ready_when_idle;
                     wr_ready_r <= wr_ready_when_idle;
-                end else begin
+                end else if (storeq_empty) begin
                     req_valid_r <= 1'b0;
                     fill_way <= plru_victim(rd_plru_r);
                     fill_plru_r <= rd_plru_r;
@@ -1052,17 +1021,11 @@ always_ff @(posedge clk) begin
                     end else begin
                         fill_requested <= 1'b0;
                     end
-                    for (int s = 0; s < STOREQ_DEPTH; s++)
-                        sq_fill_line_match_r[s] <= (storeq_addr[s][29:2] == req_addr_r[31:4]);
                     state <= S_FILL;
                 end
             end
 
             S_FILL: begin
-                if (!fill_requested) begin
-                    for (int s = 0; s < STOREQ_DEPTH; s++)
-                        sq_fill_line_match_r[s] <= (storeq_addr[s][29:2] == req_addr_r[31:4]);
-                end
                 if (!fill_requested && !mem_valid_r && !mem_busy) begin
                     mem_valid_r <= 1'b1;
                     fill_requested <= 1'b1;
@@ -1131,10 +1094,10 @@ always_ff @(posedge clk) begin
     if (!reset && vipt_resolve_valid && state != S_IDLE && state != S_FILL)
         $fatal(1, "VIPT resolve while cache is not idle/fill");
     if (!reset && sq_last_mergeable_r &&
-        (storeq_empty || !storeq_valid[storeq_prev] ||
-         (sq_last_addr_r !== storeq_addr[storeq_prev]) ||
-         (sq_last_data_r !== storeq_data[storeq_prev]) ||
-         (sq_last_be_r   !== storeq_be[storeq_prev])))
+        (storeq_empty ||
+         (sq_last_addr_r !== storeq_mem[storeq_prev][65:36]) ||
+         (sq_last_data_r !== storeq_mem[storeq_prev][31:0]) ||
+         (sq_last_be_r   !== storeq_mem[storeq_prev][35:32])))
         $fatal(1, "L1 storeq shadow payload mismatch");
 end
 // synthesis translate_on

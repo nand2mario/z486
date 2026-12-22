@@ -45,8 +45,9 @@ module cache_unit
     output logic dcache_vipt_probe_ready,
     output logic dcache_vipt_probe_accepted,
     output logic dcache_vipt_probe_direct_accepted,
-    input  logic dcache_vipt_resolve_valid,
+    input  logic        dcache_vipt_resolve_valid,
     input  logic [31:0] dcache_vipt_resolve_phys_addr_raw,
+    input  logic  [2:0] dcache_vipt_resolve_bytes,
     output logic dcache_vipt_resolve_hit,
     output logic [31:0] dcache_vipt_resolve_data,
     input  logic dcache_vipt_resolve_fill,      // a miss may fill at once
@@ -71,6 +72,7 @@ module cache_unit
     output logic dcache_cpu_resp_valid,
     output logic [31:0] dcache_cpu_dout,
     output logic dcache_stores_drained,
+    output logic dcache_vga_stores_drained,
 
     // Bus interface unit: line fills and write-buffer drain (KBA/KBWR/KBRD)
     output logic dcache_mem_valid,
@@ -187,12 +189,16 @@ wire icache_read_done = icache_cpu_resp_valid &&
 logic [31:0] icp_addr_r [0:3];
 logic  [1:0] icp_head_r, icp_tail_r;
 logic  [2:0] icp_cnt_r;
+logic        icp_busy_r;
 wire         icp_has_pend = (icp_cnt_r != 3'd0);
 wire         icp_pop      = !snoop_valid && icp_has_pend;
 wire         icp_push     = dcache_store_patch_valid && (snoop_valid || icp_has_pend);
+wire   [2:0] icp_cnt_next = icp_cnt_r + {2'd0, icp_push} - {2'd0, icp_pop};
 wire         l1_stores_drained;
+wire         l1_vga_stores_drained;
 
-assign dcache_stores_drained    = l1_stores_drained && !icp_has_pend;
+assign dcache_stores_drained     = l1_stores_drained && !icp_has_pend;
+assign dcache_vga_stores_drained = l1_vga_stores_drained;
 wire   icache_write_patch_valid = !snoop_valid && (icp_has_pend || dcache_store_patch_valid);
 wire [31:0] icache_write_patch_addr = icp_has_pend ? icp_addr_r[icp_tail_r] : dcache_store_patch_addr;
 
@@ -210,6 +216,7 @@ always_ff @(posedge clk) begin
         icp_head_r <= 2'd0;
         icp_tail_r <= 2'd0;
         icp_cnt_r  <= 3'd0;
+        icp_busy_r <= 1'b0;
         for (int k = 0; k < 4; k++) begin
             icp_addr_r[k] <= 32'h0;
         end
@@ -220,7 +227,8 @@ always_ff @(posedge clk) begin
         end
         if (icp_pop)
             icp_tail_r <= icp_tail_r + 2'd1;
-        icp_cnt_r <= icp_cnt_r + {2'd0, icp_push} - {2'd0, icp_pop};
+        icp_cnt_r  <= icp_cnt_next;
+        icp_busy_r <= (icp_cnt_next >= 3'd2);
 
         if (dcache_read_accept && !dcache_read_done)
             dcache_cpu_rd_pending <= 1'b1;
@@ -256,9 +264,10 @@ l1_cache #(
     .cpu_uncacheable(1'b0),
     .cpu_ready(dcache_cpu_ready),
     .cpu_wr_ready(dcache_cpu_wr_ready),
-    .store_patch_busy(icp_cnt_r >= 3'd2),
+    .store_patch_busy(icp_busy_r),
     .cpu_resp_valid(dcache_cpu_resp_valid),
     .stores_drained(l1_stores_drained),
+    .vga_stores_drained(l1_vga_stores_drained),
     .store_patch_addr(dcache_store_patch_addr),
     .store_patch_data(dcache_store_patch_data),
     .store_patch_be(dcache_store_patch_be),
@@ -269,6 +278,7 @@ l1_cache #(
     .vipt_probe_accepted(dcache_vipt_probe_accepted),
     .vipt_probe_direct_accepted(dcache_vipt_probe_direct_accepted),
     .vipt_resolve_phys_addr(dcache_vipt_resolve_phys_addr),
+    .vipt_resolve_bytes(dcache_vipt_resolve_bytes),
     .vipt_resolve_valid(dcache_vipt_resolve_valid),
     .vipt_resolve_data(dcache_vipt_resolve_data),
     .vipt_resolve_hit(dcache_vipt_resolve_hit_cache),

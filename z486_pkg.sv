@@ -1,5 +1,5 @@
 //
-// z486 Package — Shared Paging & Physical Memory Classification Constants
+// z486x Package — Shared Paging & Physical Memory Classification Constants
 //
 package z486_pkg;
 
