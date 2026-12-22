@@ -161,6 +161,7 @@ endfunction
 
 function automatic x87_reg_t x87_from_m80(input logic [79:0] raw);
     x87_reg_t value;
+    logic     lo63_nz;
     begin
         value = '0;
         value.sign = raw[79];
@@ -169,10 +170,11 @@ function automatic x87_reg_t x87_from_m80(input logic [79:0] raw);
         value.guard_bit = raw[10];
         value.round_bit = raw[9];
         value.sticky_bit = |raw[8:0];
-        if (raw[78:64] == 0)
-            value.class_id = (raw[63:0] == 0) ? X87_ZERO : X87_DENORMAL;
+        lo63_nz = |raw[62:0];
+        if (raw[78:64] == 15'h0000)
+            value.class_id = (!raw[63] && !lo63_nz) ? X87_ZERO : X87_DENORMAL;
         else if (raw[78:64] == 15'h7fff)
-            value.class_id = (raw[62:0] == 0) ? X87_INFINITY : X87_NAN;
+            value.class_id = !lo63_nz ? X87_INFINITY : X87_NAN;
         else
             value.class_id = X87_NORMAL;
         return value;

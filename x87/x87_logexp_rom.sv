@@ -16,7 +16,9 @@ altsyncram #(
     .width_a(100),
     .widthad_a(10),
     .numwords_a(770),
-    .outdata_reg_a("UNREGISTERED"),
+    // Built-in M10K output register (0 ALMs, cuts ~1.8 ns Tco off logexp_rom -> logexp_acc_q52;
+    // LOGEXP_LOOKUP -> LOGEXP_PREPARE -> LOGEXP_INTERPOLATE already provides 2 cycles!).
+    .outdata_reg_a("CLOCK0"),
     .address_aclr_a("NONE"),
     .outdata_aclr_a("NONE"),
     .init_file("x87_logexp_tables.mif"),
@@ -41,8 +43,10 @@ altsyncram #(
 
 `include "x87_logexp_tables.svh"
 
+logic [99:0] q_s0;
 always_ff @(posedge clk) begin
-    q <= x87_logexp_q52(address);
+    q_s0 <= x87_logexp_q52(address);
+    q    <= q_s0;
 end
 
 `endif

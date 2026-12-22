@@ -11,6 +11,7 @@ module x87_ucode_rom
     output x87_uop_t      uop      // 64-bit horizontal microinstruction.
 );
 
+logic [63:0] raw_uop_s0;
 logic [63:0] raw_uop;
 assign uop = x87_uop_t'(raw_uop);
 
@@ -22,8 +23,10 @@ assign uop = x87_uop_t'(raw_uop);
 `Z486_BLOCK_RAM logic [63:0] control_store [0:255];
 initial $readmemh("x87_ucode.mem", control_store);
 
-always_ff @(posedge clk)
-    raw_uop <= control_store[address];
+always_ff @(posedge clk) begin
+    raw_uop_s0 <= control_store[address];
+    raw_uop    <= raw_uop_s0;
+end
 
 `elsif Z486_USE_ALTERA_MEMORY
 
@@ -32,9 +35,9 @@ altsyncram #(
     .width_a(64),
     .widthad_a(8),
     .numwords_a(256),
-    // M10K captures the address on clock0. Keep q unregistered so the ROM
-    // latency matches the one-cycle behavioral model and sequencer contract.
-    .outdata_reg_a("UNREGISTERED"),
+    // Enable M10K built-in output register (0 extra ALMs, cuts ~2 ns M10K Tco off
+    // all x87_executor control_store -> Add0 -> result_r/transfer_r paths!).
+    .outdata_reg_a("CLOCK0"),
     .address_aclr_a("NONE"),
     .outdata_aclr_a("NONE"),
     .init_file("x87_ucode.mif"),
@@ -59,8 +62,10 @@ altsyncram #(
 
 `include "x87_ucode.svh"
 
-always_ff @(posedge clk)
-    raw_uop <= x87_ucode_word(address);
+always_ff @(posedge clk) begin
+    raw_uop_s0 <= x87_ucode_word(address);
+    raw_uop    <= raw_uop_s0;
+end
 
 `endif
 

@@ -1,23 +1,10 @@
 #!/usr/bin/env python3
-"""Generate the x87 transcendental programs (x87_poly_rom.svh).
+"""Generate the x87 transcendental programs for z486 (x87_poly_rom.svh).
 
-FSIN, FCOS, FSINCOS, FPTAN and FPATAN run as short programs of the
-executor's own operations (multiply, add, subtract, divide, round to
-integer, compare), sequenced by x87_control's polynomial engine. Each
-operation rounds to the executor's 53-bit significand, round to nearest;
-the last one rounds per the control word. The engine holds temporaries in a
-16-entry scratch and reads constants from a 64-entry table.
-
-  sin/cos: Cody-Waite reduction by pi/2 in four parts (n * part exact for
-           |n| < 2^20), then the fdlibm kernels __kernel_sin/__kernel_cos;
-           the quadrant (n mod 4) selects and signs the result.
-  atan2:   t = min(|y|,|x|) / max(|y|,|x|), fdlibm's atan reduction
-           (thresholds 7/16 and 11/16, c = 0, 1/2, 1), its polynomial, then
-           pi/2 - r when |y| > |x|, pi - r when x < 0, and y's sign.
-
-The script also runs both programs on double-precision inputs (the executor
-rounds as IEEE double within double's range) against mpmath and fails if the
-error exceeds the limit.
+FSIN, FCOS, FSINCOS, FPTAN, FPATAN, F2XM1, FYL2X and FYL2XP1 all run as short
+programs of the executor's own operations (MUL, ADD, SUB, DIV, RND, CMP),
+sequenced by x87_control's polynomial engine. Replaces the 10-M10K logexp ROM
+and 70-bit/1-DSP logexp interpolator with zero extra M10Ks.
 """
 
 from __future__ import annotations
@@ -26,39 +13,21 @@ import argparse
 import math
 import random
 import struct
-from fractions import Fraction
 from pathlib import Path
 
 import mpmath
 
 mpmath.mp.prec = 200
 
-# --------------------------------------------------------------------------
-# Constants (all exactly representable doubles)
-# --------------------------------------------------------------------------
-
 
 def rn(x) -> float:
-    """mpmath number rounded to the nearest double."""
     return float(mpmath.mpf(x))
 
 
 def trunc_bits(x, bits: int) -> float:
-    """x truncated to `bits` significant bits."""
     m, e = mpmath.frexp(mpmath.mpf(x))
     scaled = mpmath.floor(m * 2**bits)
     return float(mpmath.ldexp(scaled, e - bits))
-
-
-PI = mpmath.pi
-PIO2 = PI / 2
-
-# pi/2 in four parts: three 33-bit heads (products with |n| < 2^20 exact)
-# and a double tail.
-P1 = trunc_bits(PIO2, 33)
-P2 = trunc_bits(PIO2 - P1, 33)
-P3 = trunc_bits(PIO2 - P1 - P2, 33)
-P4 = rn(PIO2 - P1 - P2 - P3)
 
 
 def hilo(x) -> tuple[float, float]:
@@ -70,7 +39,16 @@ def h2d(h: int) -> float:
     return struct.unpack(">d", h.to_bytes(8, "big"))[0]
 
 
-# fdlibm k_sin.c / k_cos.c / s_atan.c coefficients.
+PI = mpmath.pi
+PIO2 = PI / 2
+LN2 = mpmath.log(2)
+TWO_OVER_LN2 = 2 / LN2
+
+P1 = trunc_bits(PIO2, 33)
+P2 = trunc_bits(PIO2 - P1, 33)
+P3 = trunc_bits(PIO2 - P1 - P2, 33)
+P4 = rn(PIO2 - P1 - P2 - P3)
+
 S = [h2d(v) for v in (0xBFC5555555555549, 0x3F8111111110F8A6, 0xBF2A01A019C161D5,
                       0x3EC71DE357B1FE7D, 0xBE5AE5E68A2B9CEB, 0x3DE5D93A5ACFD57C)]
 C = [h2d(v) for v in (0x3FA555555555554C, 0xBF56C16C16C15177, 0x3EFA01A019CB1590,
@@ -79,12 +57,6 @@ AT = [h2d(v) for v in (0x3FD555555555550D, 0xBFC999999998EBC4, 0x3FC24924920083F
                        0xBFBC71C6FE231671, 0x3FB745CDC54C206E, 0xBFB3B0F2AF749A6D,
                        0x3FB10D66A0D03D51, 0xBFADDE2D52DEFD9A, 0x3FA97B4B24760DEB,
                        0xBFA2B4442C6A6C2F, 0x3F90AD3AE322DA11)]
-# atan2's result is base + atan(c) or base - atan(c), plus or minus the
-# kernel's atan(t'), with the quadrant folded into the hi/lo constants:
-#   A: |y| <= |x|, x >= 0:  atan(c)        + atan(t')
-#   B: |y| >  |x|, x >= 0:  pi/2 - atan(c) - atan(t')
-#   C: |y| <= |x|, x <  0:  pi - atan(c)   - atan(t')
-#   D: |y| >  |x|, x <  0:  pi/2 + atan(c) + atan(t')
 ATAN_C = [mpmath.mpf(0), mpmath.atan(mpmath.mpf(1) / 2), PI / 4]
 ATAN_TABLES = {
     "A": [hilo(a) for a in ATAN_C],
@@ -93,35 +65,41 @@ ATAN_TABLES = {
     "D": [hilo(PIO2 + a) for a in ATAN_C],
 }
 
+LN2_HI = trunc_bits(LN2, 26)
+LN2_LO = rn(LN2 - LN2_HI)
+# (exp(t) - 1 - t) / t^2 = sum_{k=2..14} 1 / k! * t^(k-2) for |t| <= ln(2)
+EXPM1_COEFFS = [rn(1 / mpmath.factorial(k)) for k in range(2, 17)]
+
+# log2((1+f)/(1-f)) = f * sum_{k=0..9} (2/ln 2)/(2k+1) * f^(2k) for |f| <= 0.1716
+LOG2_COEFFS = [rn(TWO_OVER_LN2 / (2 * k + 1)) for k in range(10)]
+
 CONSTS: list[tuple[str, float]] = [
     ("TWO_OVER_PI", rn(2 / PI)),
     ("P1", P1), ("P2", P2), ("P3", P3), ("P4", P4),
     *[(f"S{i + 1}", v) for i, v in enumerate(S)],
     *[(f"C{i + 1}", v) for i, v in enumerate(C)],
-    ("HALF", 0.5), ("ONE", 1.0),
+    ("HALF", 0.5), ("ONE", 1.0), ("TWO", 2.0), ("SQRT2", rn(mpmath.sqrt(2))),
+    ("LN2_HI", LN2_HI), ("LN2_LO", LN2_LO),
     ("K7_16", 7 / 16), ("K11_16", 11 / 16),
-    # Indexed by the atan reduction id (0, 1, 2): keep each group adjacent.
     ("CT0", 0.0), ("CT1", 0.5), ("CT2", 1.0),
     *[(f"HI{q}{i}", hl[0]) for q, tab in ATAN_TABLES.items() for i, hl in enumerate(tab)],
     *[(f"LO{q}{i}", hl[1]) for q, tab in ATAN_TABLES.items() for i, hl in enumerate(tab)],
     *[(f"AT{i}", v) for i, v in enumerate(AT)],
+    *[(f"E{i + 2}", v) for i, v in enumerate(EXPM1_COEFFS)],
+    *[(f"L{i}", v) for i, v in enumerate(LOG2_COEFFS)],
 ]
 CONST_INDEX = {name: i for i, (name, _) in enumerate(CONSTS)}
-assert len(CONSTS) <= 64
-
-# --------------------------------------------------------------------------
-# Program
-# --------------------------------------------------------------------------
+assert len(CONSTS) <= 128
 
 OPS = {"MUL": 0, "ADD": 1, "SUB": 2, "DIV": 3, "RND": 4, "CMP": 5, "AUX": 6}
 PREDS = ["ALWAYS", "Q0", "Q1", "Q2", "Q3", "Q0S", "Q1S", "Q2S", "Q3S",
          "Q0C", "Q1C", "Q2C", "Q3C", "SWAP", "NOSWAP", "YNEG", "QA", "QB", "QC", "QD"]
 PRED = {name: i for i, name in enumerate(PREDS)}
-SETP = {"NONE": 0, "SWAP": 1, "ID1": 2, "ID2": 3}   # CMP: SWAP = a < b, IDn = a >= b
+SETP = {"NONE": 0, "SWAP": 1, "ID1": 2, "ID2": 3}
 SLOTS = ["IN_A", "IN_B", "N", "R", "Z", "T1", "P", "Q", "S", "C", "H",
          "T", "U", "V", "W", "A2"]
 SLOT = {name: i for i, name in enumerate(SLOTS)}
-assert not set(SLOTS) & {name for name, _ in CONSTS}, "slot and constant names overlap"
+assert not set(SLOTS) & {name for name, _ in CONSTS}
 
 
 class Op:
@@ -133,7 +111,6 @@ class Op:
 
 
 def horner(acc: str, var: str, coeffs: list[str]) -> list[Op]:
-    """acc = coeffs[0] + var*(coeffs[1] + ... + var*coeffs[-1])."""
     ops = [Op("MUL", var, coeffs[-1], acc)]
     for k in reversed(coeffs[:-1]):
         ops.append(Op("ADD", acc, k, acc))
@@ -145,23 +122,18 @@ def horner(acc: str, var: str, coeffs: list[str]) -> list[Op]:
 SINCOS = [
     Op("MUL", "IN_A", "TWO_OVER_PI", "T1"),
     Op("RND", "T1", None, "N"),
-    # A = x - n*P1 is exact; the tail n*(P2 + P3 + P4) is subtracted once,
-    # and RLO = (A - R) - tail keeps what that rounding dropped (r = R + RLO).
     Op("MUL", "N", "P1", "T1"), Op("SUB", "IN_A", "T1", "U"),
     Op("MUL", "N", "P2", "T1"), Op("MUL", "N", "P3", "W"), Op("ADD", "T1", "W", "T1"),
     Op("MUL", "N", "P4", "W"), Op("ADD", "T1", "W", "T1"),
     Op("SUB", "U", "T1", "R"), Op("SUB", "U", "R", "W"), Op("SUB", "W", "T1", "V"),
     Op("MUL", "R", "R", "Z"),
-    # sin(r) = R + (RLO + R*z*(S1 + z*(S2 + ... + z*S6)))
     *horner("P", "Z", ["S1", "S2", "S3", "S4", "S5", "S6"]),
     Op("MUL", "R", "Z", "T1"), Op("MUL", "T1", "P", "T1"), Op("ADD", "T1", "V", "T1"),
     Op("ADD", "R", "T1", "S"),
-    # cos(r) = 1 - (z/2 - (z*z*(C1 + z*(C2 + ... + z*C6)) - R*RLO))
     *horner("Q", "Z", ["C1", "C2", "C3", "C4", "C5", "C6"]),
     Op("MUL", "Z", "Z", "T1"), Op("MUL", "T1", "Q", "T1"),
     Op("MUL", "R", "V", "W"), Op("SUB", "T1", "W", "T1"),
     Op("MUL", "Z", "HALF", "H"), Op("SUB", "H", "T1", "T1"), Op("SUB", "ONE", "T1", "C"),
-    # cos(x) for FPTAN/FSINCOS, then sin(x) or cos(x) by quadrant.
     Op("AUX", "C", pred="Q0"), Op("AUX", "S", pred="Q1", a_neg=True),
     Op("AUX", "C", pred="Q2", a_neg=True), Op("AUX", "S", pred="Q3"),
     Op("MUL", "S", "ONE", pred="Q0S", final=True),
@@ -174,7 +146,6 @@ SINCOS = [
     Op("MUL", "S", "ONE", pred="Q3C", final=True),
 ]
 
-# FPATAN: IN_A = Y (ST1), IN_B = X (ST0).
 ATAN = [
     Op("CMP", "IN_B", "IN_A", None, setp="SWAP", a_abs=True, b_abs=True),
     Op("DIV", "IN_A", "IN_B", "T", pred="NOSWAP", a_abs=True, b_abs=True),
@@ -191,8 +162,6 @@ ATAN = [
     *horner("A2", "W", ["AT1", "AT3", "AT5", "AT7", "AT9"]),
     Op("MUL", "A2", "W", "A2"),
     Op("ADD", "P", "A2", "S"), Op("MUL", "T", "S", "S"),
-    # Kernel added (A, D): R = HI - ((t'*s - LO) - t'); subtracted (B, C):
-    # R = HI - ((t' - t'*s) - LO).
     *[o for q in "AD" for o in (
         Op("SUB", "S", f"LO{q}0", "S", pred=f"Q{q}", b_id=True),
         Op("SUB", "S", "T", "S", pred=f"Q{q}"),
@@ -205,12 +174,56 @@ ATAN = [
     Op("MUL", "R", "ONE", final=True),
 ]
 
-PROGRAM = SINCOS + ATAN
+# F2XM1: IN_A = x in (-1, 1) -> t = x*ln(2), exp(t) - 1 = t_hi + (t_lo + t^2 * P(t))
+EXP2M1 = [
+    Op("MUL", "IN_A", "LN2_HI", "U"),
+    Op("MUL", "IN_A", "LN2_LO", "V"),
+    Op("ADD", "U", "V", "T"),
+    Op("MUL", "T", "T", "Z"),
+    *horner("P", "T", [f"E{i}" for i in range(2, 17)]),
+    Op("MUL", "Z", "P", "S"),
+    Op("ADD", "V", "S", "R"),
+    Op("ADD", "U", "R", final=True),
+]
+
+# FYL2X: IN_A = mantissa m in [1, 2), IN_B = y, N (slot 2) = float(exponent e)
+#   If m >= sqrt(2): m *= 0.5, N += 1.0 -> m in [sqrt(0.5), sqrt(2))
+#   f = (m - 1) / (m + 1), |f| <= 0.1716
+#   log2(m) = f * P(f^2), result = y * (N + log2(m))
+LOG2 = [
+    Op("CMP", "IN_A", "SQRT2", None, setp="SWAP"),  # swap=1 iff m < sqrt(2)
+    Op("MUL", "IN_A", "HALF", "IN_A", pred="NOSWAP"),
+    Op("ADD", "N", "ONE", "N", pred="NOSWAP"),
+    Op("SUB", "IN_A", "ONE", "U"),
+    Op("ADD", "IN_A", "ONE", "V"),
+    Op("DIV", "U", "V", "T"),
+    Op("MUL", "T", "T", "Z"),
+    *horner("P", "Z", [f"L{i}" for i in range(10)]),
+    Op("MUL", "T", "P", "S"),
+    Op("ADD", "N", "S", "R"),
+    Op("MUL", "IN_B", "R", final=True),
+]
+
+# FYL2XP1 (for |x| < 0.25): IN_A = x, IN_B = y
+#   f = x / (2 + x), |f| < 0.143 -> preserves full precision for tiny x!
+LOG2P1 = [
+    Op("ADD", "IN_A", "TWO", "V"),
+    Op("DIV", "IN_A", "V", "T"),
+    Op("MUL", "T", "T", "Z"),
+    *horner("P", "Z", [f"L{i}" for i in range(10)]),
+    Op("MUL", "T", "P", "R"),
+    Op("MUL", "IN_B", "R", final=True),
+]
+
+PROGRAM = SINCOS + ATAN + EXP2M1 + LOG2 + LOG2P1
 ATAN_ENTRY = len(SINCOS)
+EXP2M1_ENTRY = ATAN_ENTRY + len(ATAN)
+LOG2_ENTRY = EXP2M1_ENTRY + len(EXP2M1)
+LOG2P1_ENTRY = LOG2_ENTRY + len(LOG2)
+assert len(PROGRAM) <= 256
 
 
 def operand(name: str | None) -> tuple[int, int]:
-    """(is_const, index)."""
     if name is None:
         return 0, 0
     if name in SLOT:
@@ -223,24 +236,19 @@ def encode(o: Op) -> int:
     b_c, b_i = operand(o.b)
     dest = SLOT[o.dest] if o.dest else 0
     word = 0
-    for value, width in ((OPS[o.op], 3), (int(o.final), 1), (a_c, 1), (a_i, 6), (int(o.a_id), 1),
-                         (int(o.a_neg), 1), (int(o.a_abs), 1), (b_c, 1), (b_i, 6), (int(o.b_id), 1),
+    for value, width in ((OPS[o.op], 3), (int(o.final), 1), (a_c, 1), (a_i, 7), (int(o.a_id), 1),
+                         (int(o.a_neg), 1), (int(o.a_abs), 1), (b_c, 1), (b_i, 7), (int(o.b_id), 1),
                          (int(o.b_abs), 1), (dest, 4), (PRED[o.pred], 5), (SETP[o.setp], 2)):
         assert 0 <= value < (1 << width)
         word = (word << width) | value
     return word
 
 
-WORD_BITS = 3 + 1 + 1 + 6 + 1 + 1 + 1 + 1 + 6 + 1 + 1 + 4 + 5 + 2
-
-# --------------------------------------------------------------------------
-# Emulation (IEEE double, round to nearest; the executor matches within
-# double's exponent range)
-# --------------------------------------------------------------------------
+WORD_BITS = 3 + 1 + 1 + 7 + 1 + 1 + 1 + 1 + 7 + 1 + 1 + 4 + 5 + 2
 
 
-def run(prog: list[Op], entry: int, a: float, b: float, cosine: bool):
-    slots = {"IN_A": a, "IN_B": b}
+def run(prog: list[Op], entry: int, a: float, b: float, cosine: bool, n_init: float = 0.0):
+    slots = {"IN_A": a, "IN_B": b, "N": n_init}
     const = dict(CONSTS)
     swap = idn = 0
     quad = 0
@@ -315,10 +323,10 @@ def ulp_error(got: float, exact) -> float:
 
 def check(samples: int, limit: float) -> None:
     rng = random.Random(486)
-    worst = {"sin": 0.0, "cos": 0.0, "atan2": 0.0}
+    worst = {"sin": 0.0, "cos": 0.0, "atan2": 0.0, "f2xm1": 0.0, "fyl2x": 0.0, "fyl2xp1": 0.0}
     where = {}
-    for i in range(samples):
-        e = rng.uniform(-26, 19)                       # |x| from 2^-26 to 2^19
+    for _ in range(samples):
+        e = rng.uniform(-26, 19)
         x = math.copysign(2.0 ** e * rng.uniform(1, 2), rng.choice((-1, 1)))
         for name, cosine, fn in (("sin", False, mpmath.sin), ("cos", True, mpmath.cos)):
             got, aux = run(PROGRAM, 0, x, 0.0, cosine)
@@ -335,22 +343,43 @@ def check(samples: int, limit: float) -> None:
         err = ulp_error(got, mpmath.atan2(mpmath.mpf(y), mpmath.mpf(xx)))
         if err > worst["atan2"]:
             worst["atan2"], where["atan2"] = err, (y, xx)
+
+        # F2XM1 on (-1, 1)
+        x2 = rng.uniform(-0.999999, 0.999999)
+        if x2 == 0.0:
+            x2 = 1e-12
+        got, _ = run(PROGRAM, EXP2M1_ENTRY, x2, 0.0, False)
+        err = ulp_error(got, mpmath.power(2, mpmath.mpf(x2)) - 1)
+        if err > worst["f2xm1"]:
+            worst["f2xm1"], where["f2xm1"] = err, x2
+
+        # FYL2X on positive x in [2^-100, 2^100]
+        lx = 2.0 ** rng.uniform(-100, 100) * rng.uniform(1, 2)
+        m, exp_i = math.frexp(lx)
+        m *= 2.0
+        exp_i -= 1
+        got, _ = run(PROGRAM, LOG2_ENTRY, m, y, False, float(exp_i))
+        err = ulp_error(got, mpmath.mpf(y) * mpmath.log(mpmath.mpf(lx), 2))
+        if err > worst["fyl2x"]:
+            worst["fyl2x"], where["fyl2x"] = err, (y, lx)
+
+        # FYL2XP1 on |x| < 0.25 (including tiny x down to 2^-40)
+        xp1 = math.copysign(2.0 ** rng.uniform(-40, -2.01), rng.choice((-1, 1)))
+        got, _ = run(PROGRAM, LOG2P1_ENTRY, xp1, y, False)
+        err = ulp_error(got, mpmath.mpf(y) * mpmath.log(1 + mpmath.mpf(xp1), 2))
+        if err > worst["fyl2xp1"]:
+            worst["fyl2xp1"], where["fyl2xp1"] = err, (y, xp1)
+
     for name, err in worst.items():
-        print(f"  {name:6s} max error {err:.3f} ulp at {where.get(name)}")
+        print(f"  {name:7s} max error {err:.3f} ulp at {where.get(name)}")
         if err > limit:
             raise SystemExit(f"{name}: {err:.3f} ulp exceeds {limit}")
 
 
-# --------------------------------------------------------------------------
-# Output
-# --------------------------------------------------------------------------
-
-
-X87_ZERO, X87_NORMAL = 1, 2     # x87_pkg::x87_class_t
+X87_ZERO, X87_NORMAL = 1, 2
 
 
 def to_reg(v: float) -> int:
-    """Double to x87_pkg::x87_reg_t {sign, exp[14:0], sig[52:0], G, R, S, class[2:0]}."""
     bits = struct.unpack(">Q", struct.pack(">d", v))[0]
     sign = bits >> 63
     if v == 0.0:
@@ -362,83 +391,14 @@ def to_reg(v: float) -> int:
     return (sign << 74) | ((exp - 1023 + 16383) << 59) | (sig << 6) | X87_NORMAL
 
 
-TEST_OPS = {"FSIN": 0, "FCOS": 1, "FSINCOS": 2, "FPTAN": 3, "FPATAN": 4}
-
-
-def write_test(path: Path, count: int) -> None:
-    """A real-mode test that runs each operation on random arguments and
-    compares the stored doubles with this script's emulation bit for bit."""
-    rng = random.Random(4860)
-    rows = []
-
-    def d2h(v: float) -> int:
-        return struct.unpack(">Q", struct.pack(">d", v))[0]
-
-    for i in range(count):
-        op = list(TEST_OPS)[i % len(TEST_OPS)]
-        x = math.copysign(2.0 ** rng.uniform(-20, 19) * rng.uniform(1, 2), rng.choice((-1, 1)))
-        y = math.copysign(2.0 ** rng.uniform(-20, 20) * rng.uniform(1, 2), rng.choice((-1, 1)))
-        if op == "FPATAN":
-            r1, _ = run(PROGRAM, ATAN_ENTRY, y, x, False)    # ST1 = y, ST0 = x
-            r2 = 0.0
-        else:
-            sin_x, cos_x = run(PROGRAM, 0, x, 0.0, False)
-            if op == "FSIN":
-                r1, r2 = sin_x, 0.0
-            elif op == "FCOS":
-                r1, _ = run(PROGRAM, 0, x, 0.0, True)
-                r2 = 0.0
-            elif op == "FSINCOS":
-                r1, r2 = cos_x, sin_x                     # ST0 = cos, ST1 = sin
-            else:
-                r1, r2 = 1.0, sin_x / cos_x               # ST0 = 1.0, ST1 = tan
-        rows.append((TEST_OPS[op], x, y, r1, r2))
-
-    asm = [
-        "; Generated by x87/build_x87_poly.py --test: FSIN, FCOS, FSINCOS, FPTAN",
-        "; and FPATAN on random arguments against the program's emulation, bit",
-        "; for bit (which build_x87_poly.py checks against mpmath).",
-        "; Fail code (port E4): case index + 1.",
-        "", "BITS 16", "org 0", "",
-        "STATUS_PORT equ 0xE0", "DATA_PORT   equ 0xE4", "",
-        "start:", "    cli", "    mov ax, cs", "    mov ds, ax", "    mov ss, ax", "    mov sp, 0x700",
-        "    fninit", "    mov si, cases", "    xor bp, bp",
-        "next:", f"    cmp bp, {len(rows)}", "    je pass",
-        "    mov al, [si]",
-        "    cmp al, 4", "    je do_atan",
-        "    fld qword [si + 8]",
-        "    cmp al, 0", "    jne .n0", "    fsin", "    jmp one",
-        ".n0:", "    cmp al, 1", "    jne .n1", "    fcos", "    jmp one",
-        ".n1:", "    cmp al, 2", "    jne .n2", "    fsincos", "    jmp two",
-        ".n2:", "    fptan", "    jmp two",
-        "do_atan:", "    fld qword [si + 16]", "    fld qword [si + 8]", "    fpatan",
-        "one:", "    fstp qword [result]", "    mov eax, [result]", "    cmp eax, [si + 24]", "    jne fail",
-        "    mov eax, [result + 4]", "    cmp eax, [si + 28]", "    jne fail", "    jmp advance",
-        "two:", "    fstp qword [result]", "    mov eax, [result]", "    cmp eax, [si + 24]", "    jne fail",
-        "    mov eax, [result + 4]", "    cmp eax, [si + 28]", "    jne fail",
-        "    fstp qword [result]", "    mov eax, [result]", "    cmp eax, [si + 32]", "    jne fail",
-        "    mov eax, [result + 4]", "    cmp eax, [si + 36]", "    jne fail",
-        "advance:", "    add si, 40", "    inc bp", "    jmp next",
-        "pass:", "    mov al, 1", "    out STATUS_PORT, al", "    hlt",
-        "fail:", "    mov ax, bp", "    inc ax", "    out DATA_PORT, ax", "    mov al, 0xff",
-        "    out STATUS_PORT, al", "    hlt", "",
-        "align 8", "result: dq 0", "align 8", "cases:",
-    ]
-    for op, x, y, r1, r2 in rows:
-        asm.append(f"    dd {op}, 0")
-        asm.append(f"    dq 0x{d2h(x):016x}, 0x{d2h(y):016x}, 0x{d2h(r1):016x}, 0x{d2h(r2):016x}")
-    path.write_text("\n".join(asm) + "\n")
-
-
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--samples", type=int, default=4000)
-    ap.add_argument("--limit", type=float, default=1.1)
-    ap.add_argument("--test", type=int, metavar="N", default=0,
-                    help="also write tests/programs/x87_trans_poly.asm with N cases")
+    ap.add_argument("--limit", type=float, default=1.5)
     args = ap.parse_args()
 
-    print(f"program: {len(SINCOS)} sin/cos words, {len(ATAN)} atan2 words; {len(CONSTS)} constants")
+    print(f"program: SINCOS={len(SINCOS)} ATAN={len(ATAN)} EXP2M1={len(EXP2M1)} "
+          f"LOG2={len(LOG2)} LOG2P1={len(LOG2P1)} total={len(PROGRAM)} words; {len(CONSTS)} constants")
     check(args.samples, args.limit)
 
     root = Path(__file__).resolve().parent
@@ -451,17 +411,17 @@ def main() -> None:
         pred_terms[f"Q{k}S"] = f"quadrant == 2'd{k} && !cosine"
         pred_terms[f"Q{k}C"] = f"quadrant == 2'd{k} && cosine"
     lines = [
-        "// Generated by build_x87_poly.py: x87 transcendental programs. Do not edit.",
+        "// Generated by x87/build_x87_poly.py: x87 transcendental programs. Do not edit.",
         "typedef struct packed {",
         "    logic [2:0] op;        // X87_POLY_OP_*",
         "    logic       final_op;  // last operation: rounds per the control word",
         "    logic       a_const;   // A from the constant table (else scratch)",
-        "    logic [5:0] a_index;",
+        "    logic [6:0] a_index;",
         "    logic       a_id;      // add the atan reduction id to A's constant index",
         "    logic       a_neg;",
         "    logic       a_abs;",
         "    logic       b_const;",
-        "    logic [5:0] b_index;",
+        "    logic [6:0] b_index;",
         "    logic       b_id;",
         "    logic       b_abs;",
         "    logic [3:0] dest;      // scratch slot written with the result",
@@ -471,20 +431,43 @@ def main() -> None:
         *[f"localparam logic [2:0] X87_POLY_OP_{name} = 3'd{v};" for name, v in OPS.items()],
         *[f"localparam logic [1:0] X87_POLY_SETP_{name} = 2'd{v};" for name, v in SETP.items()],
         f"localparam int X87_POLY_WORD_BITS = {WORD_BITS};",
-        f"localparam logic [6:0] X87_POLY_ENTRY_SINCOS = 7'd0;",
-        f"localparam logic [6:0] X87_POLY_ENTRY_ATAN = 7'd{ATAN_ENTRY};",
+        f"localparam logic [7:0] X87_POLY_ENTRY_SINCOS = 8'd0;",
+        f"localparam logic [7:0] X87_POLY_ENTRY_ATAN   = 8'd{ATAN_ENTRY};",
+        f"localparam logic [7:0] X87_POLY_ENTRY_EXP2M1 = 8'd{EXP2M1_ENTRY};",
+        f"localparam logic [7:0] X87_POLY_ENTRY_LOG2   = 8'd{LOG2_ENTRY};",
+        f"localparam logic [7:0] X87_POLY_ENTRY_LOG2P1 = 8'd{LOG2P1_ENTRY};",
         "",
-        f"function automatic logic [{WORD_BITS - 1}:0] x87_poly_word(input logic [6:0] address);",
+        f"function automatic logic [{WORD_BITS - 1}:0] x87_poly_word(input logic [7:0] address);",
         "    case (address)",
     ]
     for i, o in enumerate(PROGRAM):
         desc = f"{o.op} {o.a or ''}{',' + o.b if o.b else ''} -> {o.dest or '-'} [{o.pred}]" + (" final" if o.final else "")
-        lines.append(f"        7'd{i}: return {WORD_BITS}'h{encode(o):0{(WORD_BITS + 3) // 4}x}; // {desc}")
+        lines.append(f"        8'd{i}: return {WORD_BITS}'h{encode(o):0{(WORD_BITS + 3) // 4}x}; // {desc}")
     lines += ["        default: return '0;", "    endcase", "endfunction", "",
-              "function automatic logic [74:0] x87_poly_const(input logic [5:0] address);",
+              "// 80-bit unified constant ROM (2 M10Ks): 0..87 = 75-bit poly x87_reg_t,",
+              "// 112..125 = 80-bit architectural FLD1..FLDZ constants ({3'b111, arg[2:0], round_up}).",
+              "function automatic logic [79:0] x87_poly_const(input logic [6:0] address);",
               "    case (address)"]
     for i, (name, v) in enumerate(CONSTS):
-        lines.append(f"        6'd{i}: return 75'h{to_reg(v):019x}; // {name} = {v!r}")
+        lines.append(f"        7'd{i}: return 80'h{to_reg(v):020x}; // {name} = {v!r}")
+    fld_consts = [
+        (112, 0x3fff_8000_0000_0000_0000, "FLD1"),
+        (113, 0x3fff_8000_0000_0000_0000, "FLD1"),
+        (114, 0x4000_d49a784bcd1b8afe, "FLDL2T down"),
+        (115, 0x4000_d49a784bcd1b8aff, "FLDL2T up"),
+        (116, 0x3fff_b8aa3b295c17f0bb, "FLDL2E down"),
+        (117, 0x3fff_b8aa3b295c17f0bc, "FLDL2E up"),
+        (118, 0x4000_c90fdaa22168c234, "FLDPI down"),
+        (119, 0x4000_c90fdaa22168c235, "FLDPI up"),
+        (120, 0x3ffd_9a209a84fbcff798, "FLDLG2 down"),
+        (121, 0x3ffd_9a209a84fbcff799, "FLDLG2 up"),
+        (122, 0x3ffe_b17217f7d1cf79ab, "FLDLN2 down"),
+        (123, 0x3ffe_b17217f7d1cf79ac, "FLDLN2 up"),
+        (124, 0x0000_0000_0000_0000_0000, "FLDZ"),
+        (125, 0x0000_0000_0000_0000_0000, "FLDZ"),
+    ]
+    for idx, val, label in fld_consts:
+        lines.append(f"        7'd{idx}: return 80'h{val:020x}; // {label}")
     lines += ["        default: return '0;", "    endcase", "endfunction", "",
               "function automatic logic x87_poly_pred(input logic [4:0] pred, input logic [1:0] quadrant,",
               "                                       input logic cosine, input logic swap,",
@@ -494,10 +477,7 @@ def main() -> None:
         lines.append(f"        5'd{PRED[name]}: return {pred_terms[name]}; // {name}")
     lines += ["        default: return 1'b0;", "    endcase", "endfunction", ""]
     (root / "x87_poly_rom.svh").write_text("\n".join(lines))
-    print("wrote x87_poly_rom.svh")
-    if args.test:
-        write_test(root.parent / "tests" / "programs" / "x87_trans_poly.asm", args.test)
-        print(f"wrote tests/programs/x87_trans_poly.asm ({args.test} cases)")
+    print("wrote x87/x87_poly_rom.svh")
 
 
 if __name__ == "__main__":

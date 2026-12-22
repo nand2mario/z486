@@ -20,8 +20,10 @@ x87/x87_ucode_pkg.sv
 x87/x87_ucode_rom.sv
 x87/x87_sequencer.sv
 x87/x87_executor.sv
+x87/x87_fp_div.sv
+x87/x87_fp_mul.sv
+x87/x87_fp_add.sv
 x87/x87_transfer_fifo.sv
-x87/x87_stack_mem.sv
 x87/x87_command_rom.sv
 x87/x87_control.sv
 z486.sv
