@@ -74,7 +74,8 @@
 @inst pop_ev_reg op=8F/0 modrm=reg
     @RM := POP.OPSZ()
 
-@inst pop_ev_mem op=8F/0 modrm=mem -> ms_pop_mem
+@inst pop_ev_mem op=8F/0 modrm=mem
+    POP.OPSZ(SEC_ST_EDI)
 
 ; --- LEAVE (1 uop) & ENTER / PUSHA / POPA / PUSHF / POPF ---
 @inst leave_c9 op=C9
@@ -90,18 +91,17 @@
 ; MSROM Stack & Frame Routines
 ; =============================================================================
 
-; POP [mem] evaluates EA after ESP advances (required for POP [ESP+disp])
-ms_pop_mem:
-    T0 := POP.OPSZ()
-    [EOM] [EA] := MOV.OPSZ(T0)
+; (POP [mem] is now a 1-uop direct instruction using MEM_POP + SEC_ST_EA)
 
 ; PUSHA / PUSHAD: pre-probe top slot & write bottom slot first for two-page fault safety
 ms_pusha:
     T0 := MOV.SASZ(ESP)
     TMPA := SUB.SASZ(T0, M_OPSZ)
     PROBE_W.OPSZ([SS:TMPA])
-    T1 := SHL.32(M_OPSZ, #3)
-    TMPA := SUB.SASZ(T0, T1)
+    T0 := ADD.32(M_OPSZ, M_OPSZ)
+    T0 := ADD.32(T0, T0)
+    T0 := ADD.32(T0, T0)
+    TMPA := SUB.SASZ(ESP, T0)
     T2 := MOV.SASZ(TMPA)
     [SS:TMPA] := MOV.OPSZ(EDI, SEC_TMPA_STEP)
     [SS:TMPA] := MOV.OPSZ(ESI, SEC_TMPA_STEP)
@@ -116,14 +116,17 @@ ms_pusha:
 ; POPA / POPAD: read top slot (EAX -> T0) and bottom slot (EDI) first so any fault
 ; fires before architectural GPRs change; popped ESP slot is discarded on 486.
 ms_popa:
-    T1 := IMUL.32(M_OPSZ, #7)
-    TMPA := ADD.SASZ(ESP, T1)
+    T0 := ADD.32(M_OPSZ, M_OPSZ)
+    T0 := ADD.32(T0, T0)
+    T0 := ADD.32(T0, T0)
+    T0 := SUB.32(T0, M_OPSZ)
+    TMPA := ADD.SASZ(ESP, T0)
     T0 := MOV.OPSZ([SS:TMPA])
     TMPA := MOV.SASZ(ESP)
     EDI := MOV.OPSZ([SS:TMPA], SEC_TMPA_STEP)
     ESI := MOV.OPSZ([SS:TMPA], SEC_TMPA_STEP)
     EBP := MOV.OPSZ([SS:TMPA], SEC_TMPA_STEP)
-    TMPA := ADD.SASZ(TMPA, M_OPSZ)
+    EAX := MOV.OPSZ([SS:TMPA], SEC_TMPA_STEP)
     EBX := MOV.OPSZ([SS:TMPA], SEC_TMPA_STEP)
     EDX := MOV.OPSZ([SS:TMPA], SEC_TMPA_STEP)
     ECX := MOV.OPSZ([SS:TMPA], SEC_TMPA_STEP)

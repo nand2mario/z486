@@ -12,6 +12,9 @@
 @inst wbinvd_0f09 op=0F09 [CPL0]
     SYS_OP(SYS_WBINVD)
 
+; --- CPUID (0F A2, Intel486 SL-enhanced / DX2 / DX4) ---
+@inst cpuid_0fa2  op=0FA2 -> ms_cpuid
+
 ; --- MOV CRn / DRn / TRn (mod[7:6] ignored on 386/486, always uses GPR @RM) ---
 @inst mov_rd_cr op=0F20 modrm=both [CPL0]
     @RM := SYS_OP.32(SYS_MOV_FROM_CR)
@@ -52,8 +55,12 @@
 @inst esc_d9_fld32 op=D9/0 modrm=mem
     [X87] X87_DISPATCH.32([EA], X87_CMD)
 
-@inst esc_d9_fst32   op=D9/2 modrm=mem -> ms_x87_st32
-@inst esc_d9_fstp32  op=D9/3 modrm=mem -> ms_x87_stp32
+@inst esc_d9_fst32   op=D9/2 modrm=mem
+    [X87] [EA] := X87_DISPATCH.32(X87_ST32)
+
+@inst esc_d9_fstp32  op=D9/3 modrm=mem
+    [X87] [EA] := X87_DISPATCH.32(X87_ST32)
+
 @inst esc_d9_fldenv  op=D9/4 modrm=mem -> ms_x87_env_load
 
 @inst esc_d9_fldcw   op=D9/5 modrm=mem
@@ -70,8 +77,12 @@
 @inst esc_db_fild32  op=DB/0 modrm=mem
     [X87] X87_DISPATCH.32([EA], X87_CMD)
 
-@inst esc_db_fist32  op=DB/2 modrm=mem -> ms_x87_st32
-@inst esc_db_fistp32 op=DB/3 modrm=mem -> ms_x87_stp32
+@inst esc_db_fist32  op=DB/2 modrm=mem
+    [X87] [EA] := X87_DISPATCH.32(X87_ST32)
+
+@inst esc_db_fistp32 op=DB/3 modrm=mem
+    [X87] [EA] := X87_DISPATCH.32(X87_ST32)
+
 @inst esc_db_fld80   op=DB/5 modrm=mem -> ms_x87_m80
 @inst esc_db_fstp80  op=DB/7 modrm=mem -> ms_x87_stp80
 
@@ -92,8 +103,12 @@
 @inst esc_df_fild16  op=DF/0 modrm=mem
     [X87] X87_DISPATCH.16([EA], X87_CMD)
 
-@inst esc_df_fist16  op=DF/2 modrm=mem -> ms_x87_st16
-@inst esc_df_fistp16 op=DF/3 modrm=mem -> ms_x87_stp16
+@inst esc_df_fist16  op=DF/2 modrm=mem
+    [X87] [EA] := X87_DISPATCH.16(X87_ST32)
+
+@inst esc_df_fistp16 op=DF/3 modrm=mem
+    [X87] [EA] := X87_DISPATCH.16(X87_ST32)
+
 @inst esc_df_fbld80  op=DF/4 modrm=mem -> ms_x87_m80
 @inst esc_df_fild64  op=DF/5 modrm=mem -> ms_x87_m64
 @inst esc_df_fbstp80 op=DF/6 modrm=mem -> ms_x87_stp80
@@ -109,6 +124,13 @@ ms_x87_m64:
     T0 := MOV.32([TMPA], SEC_TMPA_STEP)
     T1 := MOV.32([TMPA])
     [X87, EOM] X87_DISPATCH(T0, T1, X87_CMD)
+
+ms_cpuid:
+    T0  := MOV.32(EAX)
+    EAX := SYS_OP.32(T0, SYS_CPUID_EAX)
+    EBX := SYS_OP.32(T0, SYS_CPUID_EBX)
+    ECX := SYS_OP.32(T0, SYS_CPUID_ECX)
+    [EOM] EDX := SYS_OP.32(T0, SYS_CPUID_EDX)
 
 ms_x87_m80:
     SYS_OP(SYS_WAIT_FPU)

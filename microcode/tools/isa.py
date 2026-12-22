@@ -413,6 +413,10 @@ SYS_SUBOPS = {
     "SYS_INHIBIT_IRQ":  13,
     "SYS_IO_PERM_CHK":  14,  # Check IOPL + TSS I/O permission bitmap for port `src_a`, width `sz_mode`
     "SYS_WAIT_FPU":     15,  # FWAIT / WAIT (#NM if MP&TS, #MF if unmasked error & NE=1)
+    "SYS_CPUID_EAX":    16,  # CPUID result EAX for leaf in src_a
+    "SYS_CPUID_EBX":    17,  # CPUID result EBX for leaf in src_a
+    "SYS_CPUID_ECX":    18,  # CPUID result ECX for leaf in src_a
+    "SYS_CPUID_EDX":    19,  # CPUID result EDX for leaf in src_a
 }
 
 EVENT_SUBOPS = {
@@ -443,6 +447,7 @@ X87_SUBOPS = {
     "X87_FNSTSW_MEM": 6,  # dst = status_word (after EM/TS check, for DD /7)
     "X87_ENV_SAVE":   7,  # Execute FNSTENV / FNSAVE to [seg:EA] (with write-probe fault safety)
     "X87_ENV_LOAD":   8,  # Execute FLDENV / FRSTOR from [seg:EA] (with read fault safety)
+    "X87_ST32":       9,  # 1-uop single-transfer FST/FSTP m32, FIST/FISTP m32/m16 (write-probe + convert + pop)
 }
 
 ALL_SUBOP_CONSTS: dict[str, int] = {}

@@ -318,6 +318,10 @@ localparam logic [14:0] SYS_HLT = 15'd12;
 localparam logic [14:0] SYS_INHIBIT_IRQ = 15'd13;
 localparam logic [14:0] SYS_IO_PERM_CHK = 15'd14;
 localparam logic [14:0] SYS_WAIT_FPU = 15'd15;
+localparam logic [14:0] SYS_CPUID_EAX = 15'd16;
+localparam logic [14:0] SYS_CPUID_EBX = 15'd17;
+localparam logic [14:0] SYS_CPUID_ECX = 15'd18;
+localparam logic [14:0] SYS_CPUID_EDX = 15'd19;
 localparam logic [14:0] EVT_RAISE_UD = 15'd0;
 localparam logic [14:0] EVT_RAISE_GP0 = 15'd1;
 localparam logic [14:0] EVT_RAISE_GP_SEL = 15'd2;
@@ -342,5 +346,6 @@ localparam logic [14:0] X87_FLDCW = 15'd5;
 localparam logic [14:0] X87_FNSTSW_MEM = 15'd6;
 localparam logic [14:0] X87_ENV_SAVE = 15'd7;
 localparam logic [14:0] X87_ENV_LOAD = 15'd8;
+localparam logic [14:0] X87_ST32 = 15'd9;
 
 `endif // Z486_UOP_DEFS_SVH
