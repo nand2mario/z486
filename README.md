@@ -31,8 +31,9 @@ Every x86 instruction flows through a single 6-stage unified pipeline
 ![z486 6-stage unified pipeline](docs/pipeline.svg)
 
 * **Fetch & branch prediction (`F`, `z486_btb_pf.sv`):** 32-byte prefetch
-  buffer fed by the 8 KB L1 instruction cache, backed by a 512-entry
-  direct-mapped BTB, 4-entry RSB, and 2-line loop cache.
+  buffer fed by the 16 KB 2-way L1 instruction cache, backed by a 512-entry
+  direct-mapped BTB, 4K×2-bit GShare conditional predictor, 4-entry RSB, and
+  2-line loop cache.
 * **Decode (`D1`, `z486_decoder.sv`, `z486_roms.sv`):** Decodes opcodes, one
   free prefix or `0F` escape, ModR/M, SIB, displacement, and immediates,
   dispatching into the unified 80-bit micro-op ROMs (`dispatch_op`,
@@ -41,26 +42,29 @@ Every x86 instruction flows through a single 6-stage unified pipeline
   segment-base adder with AGI/stack forwarding, multi-uop MSROM sequencer
   (`ucode.hex`), and Stage-1 VIPT L1D preread launch.
 * **Memory & register read (`M`, `z486.sv`, `l1_cache.sv`, `paging_tlb.sv`):**
-  Stage-2 VIPT L1D tag/data resolution, 128-entry DTLB and segment checks, GPR
-  read with exact store-to-load forwarding, and a stall buffer (`m_lat_*`)
-  decoupling `AG` from `E`.
+  Stage-2 VIPT L1D tag/data resolution (16 KB 4-way), 128-entry DTLB and
+  segment checks, GPR read with exact store-to-load forwarding, and a stall
+  buffer (`m_lat_*`) decoupling `AG` from `E`.
 * **Execution (`E`, `z486.sv`, `z486_eu2_sidecar.sv`, `z486_eu3_x87.sv`):**
-  Single-cycle 32-bit ALU and barrel shifter, lazy flags, fused load-op/RMW and
-  pipelined `REP MOVS`/`REP STOS`, DSP-backed multiply/divide sidecar (`EU2`),
-  and direct x87 FPU dispatch (`EU3`) with an 8-entry command queue, 0-cycle
-  `FXCH` tag renaming, DSP barrel shifters, and integer/FDIV overlap.
+  Single-cycle 32-bit ALU, barrel shifter, and RMW/bit-test operations, lazy
+  flags, pipelined `REP MOVS`/`REP STOS`, DSP-backed multiply and 2-bit+LZ
+  divide sidecar (`EU2`), `CPUID` (`0F A2`), and direct x87 FPU dispatch
+  (`EU3`) with pipelined 64-bit DSP add/mul/div pipes (`x87_fp_add`,
+  `x87_fp_mul`, `x87_fp_div`), 1-uop `FST`/`FSTP`/`FIST`/`FISTP` m32 stores,
+  0-cycle `FXCH` tag renaming, and integer/x87 overlap.
 * **Writeback, memory & protection (`W`, `z486_mmu_arb.sv`, `z486_prot_pm.sv`,
-  `cache_unit.sv`, `paging_walker.sv`):** 1-cycle delayed GPR commit (`lw0`/`lw1`,
-  fully bypassed back to `AG`/`M`/`E`), posted write-through store buffer,
-  8 KB L1I + 8 KB VIPT L1D + 32 KB 2-way M10K L2 cache, hardware page walker,
-  and full IA-32 segmentation/protection with precise fault/IRQ boundaries and
-  self-modifying code (SMC) snooping.
+  `cache_unit.sv`, `paging_walker.sv`):** Direct GPR commit with exact
+  forwarding back to `AG`/`M`/`E`, posted write-through store buffer,
+  16 KB L1I + 16 KB VIPT L1D + 32 KB 2-way M10K L2 cache, hardware page walker,
+  compact M10K microcoded IA-32 protection/V86/task-switch engine
+  (`z486_prot_pm_rom.svh`), precise fault/IRQ boundaries, and self-modifying
+  code (SMC) snooping.
 * **Hardware debug tap:** Optional read-only state/event tap (`ENABLE_HW_DEBUG`)
   for live on-board inspection, trace capture, and single-stepping.
 
 ## Performance
 
-### DE10-Nano at 85 MHz (`z486_MiSTer`)
+### DE10-Nano at 90 MHz (`z486_MiSTer`)
 
 Board-measured DOS benchmarks on DE10-Nano compared against `1.x`, `ao486`,
 and real 1990s VLB/PCI PCs (medians from [Phil's Ultimate VGA Benchmark Database](https://www.philscomputerlab.com/phils-ultimate-vga-benchmark-database-project.html)):
@@ -74,13 +78,12 @@ and real 1990s VLB/PCI PCs (medians from [Phil's Ultimate VGA Benchmark Database
 | Intel Pentium 60 | 63.0 | 17.1 | 36.1 | 13.4 | — |
 | Intel 486DX4-100 | 65.1 | 17.9 | 36.4 | 9.9 | — |
 | AMD Am5x86-133 | 79.9 | 20.4 | 45.8 | 12.6 | — |
-| **z486 (85 MHz)** | **86.2** | **20.7** | **42.4** | **11.7** | **236.7** |
+| **z486 (90 MHz)** | **106.2** | **23.5** | **48.6** | **16.8** | **325.6** |
 | Intel Pentium 100 | 91.3 | 27.5 | 54.2 | 23.0 | — |
 
-At 85 MHz, the 6-stage `z486` (`main`) gains **+21% to +46%** over `1.x`
-(`20261025`). It outperforms a 100 MHz Intel 486DX4-100 across every benchmark
-(including Quake) and beats a 133 MHz AMD Am5x86-133 in 3DBench and PC Player
-Benchmark (while approaching it in DOOM and Quake).
+At 90 MHz (45 MHz SoC bus), `z486` (`main`) reaches **2x** the Quake speed and
+**+39% to +101%** across benchmarks over `1.x` (`20261025`), outperforming an
+AMD Am5x86-133 across every benchmark and sitting in early Pentium-75/90 class.
 
 *Notes: Real-PC rows are medians of VLB/PCI entries in Phil's database
 (`3DBENCH2`, `PCPBENCH /VGAMODE`, `DOOM -timedemo demo3` high detail via
@@ -89,11 +92,12 @@ were measured on DE10-Nano (`z486` uses `3DBench 1.0c`; `ao486` has no x87 FPU).
 
 ### Simulation (Dhrystone 2.1 & microbenchmarks)
 
-* **Dhrystone 2.1 (`gcc -O2`, 200 iterations):** `1.809 CPI` (down from
-  `2.800 CPI` in the initial August 2026 release and `2.0 CPI` in October 2026).
-* **65-kernel microbenchmark suite (`make -C tests timing`):** `0.74x` cycles
+* **Dhrystone 2.1 (`gcc -O2`, 200 iterations):** `1.667 CPI` (down from
+  `2.800 CPI` in the initial August 2026 release, `2.0 CPI` in October 2026,
+  and `1.809 CPI` in December 2026).
+* **65-kernel microbenchmark suite (`make -C tests timing`):** `0.52x` cycles
   vs. Intel486 DX geometric mean across integer, memory, branch, hazard, x87,
-  DOOM, and Quake kernels (`0.70x` on x87 kernels, `0.61x` vs. `1.x`).
+  DOOM, and Quake kernels (`0.24x` on x87 kernels).
 
 ## Technical report
 
@@ -108,6 +112,7 @@ regenerate the SystemVerilog headers and `.hex`/`.mif` ROM images with:
 
 ```bash
 python3 scripts/sync_roms.py
+python3 scripts/build_prot_pm_rom.py
 ```
 
 ## Build and test

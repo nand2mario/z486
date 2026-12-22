@@ -315,7 +315,7 @@ module tb_l1_icache #(parameter ENABLE_SHARED_MAILBOX = 0);
         cache_read(32'h280, 128'h2800_0003_2800_0002_2800_0001_2800_0000);
         cache_read(32'h300, 128'h3000_0003_3000_0002_3000_0001_3000_0000);
         cache_read(32'h380, 128'h3800_0003_3800_0002_3800_0001_3800_0000);
-        if (!dut.tag_way1[0][20] || dut.tag_way1[0][19:0] != 20'h00006) begin
+        if (!dut.tag_way1[0][19] || dut.tag_way1[0][18:0] != 19'h00003) begin
             $display("L1 ICACHE COLLISION SETUP expected 0x300 in way 1");
             $fatal(1);
         end

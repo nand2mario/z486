@@ -24,8 +24,10 @@ X87_RTL := $(X87_DIR)/x87_pkg.sv \
 			$(X87_DIR)/x87_ucode_rom.sv \
 			$(X87_DIR)/x87_sequencer.sv \
 			$(X87_DIR)/x87_executor.sv \
+			$(X87_DIR)/x87_fp_div.sv \
+			$(X87_DIR)/x87_fp_mul.sv \
+			$(X87_DIR)/x87_fp_add.sv \
 			$(X87_DIR)/x87_transfer_fifo.sv \
-			$(X87_DIR)/x87_stack_mem.sv \
 			$(X87_DIR)/x87_command_rom.sv \
 			$(X87_DIR)/x87_control.sv
 
@@ -51,6 +53,7 @@ RTL_SRCS := $(Z486_DIR)/z486_pkg.sv \
 
 RTL_DEPS := $(Z486_DIR)/z486_types.svh \
 			$(Z486_DIR)/z486_platform.svh \
+			$(Z486_DIR)/z486_prot_pm_rom.svh \
 			$(Z486_DIR)/uop_defs.svh \
 			$(Z486_DIR)/rom_entries.svh \
 			$(Z486_DIR)/struct_op.svh \
@@ -253,8 +256,9 @@ obj_dir_x87_core/Vtb_x87_core: $(X87_DIR)/x87_ucode.svh \
 		$(X87_DIR)/x87_ucode_pkg.sv \
 		$(X87_DIR)/x87_ucode_rom.sv $(X87_DIR)/x87_sequencer.sv \
 		$(X87_DIR)/x87_executor.sv \
+		$(X87_DIR)/x87_fp_div.sv $(X87_DIR)/x87_fp_mul.sv \
+		$(X87_DIR)/x87_fp_add.sv \
 		$(X87_DIR)/x87_transfer_fifo.sv \
-		$(X87_DIR)/x87_stack_mem.sv \
 		$(X87_DIR)/x87_command_rom.sv \
 		$(X87_DIR)/x87_logexp_rom.sv \
 		$(X87_DIR)/x87_control.sv $(TB_X87_CORE_SRCS) \
@@ -265,8 +269,10 @@ obj_dir_x87_core/Vtb_x87_core: $(X87_DIR)/x87_ucode.svh \
 		$(X87_DIR)/x87_pkg.sv \
 		$(X87_DIR)/x87_ucode_pkg.sv $(X87_DIR)/x87_ucode_rom.sv \
 		$(X87_DIR)/x87_sequencer.sv $(X87_DIR)/x87_executor.sv \
+		$(X87_DIR)/x87_fp_div.sv $(X87_DIR)/x87_fp_mul.sv \
+		$(X87_DIR)/x87_fp_add.sv \
 		$(X87_DIR)/x87_transfer_fifo.sv \
-		$(X87_DIR)/x87_stack_mem.sv $(X87_DIR)/x87_command_rom.sv \
+		$(X87_DIR)/x87_command_rom.sv \
 		$(X87_DIR)/x87_control.sv \
 		$(CPP_X87_CORE_SRCS)
 	@echo "Build complete: obj_dir_x87_core/Vtb_x87_core"

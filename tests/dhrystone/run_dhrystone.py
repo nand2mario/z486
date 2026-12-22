@@ -51,8 +51,10 @@ X87_RTL = [
     "x87_ucode_rom.sv",
     "x87_sequencer.sv",
     "x87_executor.sv",
+    "x87_fp_div.sv",
+    "x87_fp_mul.sv",
+    "x87_fp_add.sv",
     "x87_transfer_fifo.sv",
-    "x87_stack_mem.sv",
     "x87_command_rom.sv",
     "x87_control.sv",
 ]

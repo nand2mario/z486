@@ -5,8 +5,9 @@ module tb_protected_mode #(
     parameter ENABLE_X87 = 0,
     parameter ENABLE_SHARED_MAILBOX = 0,
     parameter MEM_SIZE = 1 << 19,
-    parameter DCACHE_SET_BITS = 7,
-    parameter DCACHE_LINE_WRAP = 1
+    parameter DCACHE_SET_BITS = 8,
+    parameter DCACHE_LINE_WRAP = 1,
+    parameter ICACHE_SET_BITS = 8
 );
 
     reg clk = 0;
@@ -77,7 +78,8 @@ module tb_protected_mode #(
         .ENABLE_X87(ENABLE_X87),
         .ENABLE_SHARED_MAILBOX(ENABLE_SHARED_MAILBOX),
         .DCACHE_SET_BITS(DCACHE_SET_BITS),
-        .DCACHE_LINE_WRAP(DCACHE_LINE_WRAP)
+        .DCACHE_LINE_WRAP(DCACHE_LINE_WRAP),
+        .ICACHE_SET_BITS(ICACHE_SET_BITS)
     ) dut (
         .clk               (clk),
         .reset_n           (reset_n),
@@ -148,14 +150,23 @@ module tb_protected_mode #(
                 dut.x87.gen_x87.control.status_flags    = x87_status_arg;
                 dut.x87.gen_x87.control.top             = x87_top_arg;
                 dut.x87.gen_x87.control.tag_word        = x87_tag_arg;
-                dut.x87.gen_x87.control.stack_mem.mem[0]= x87_fpr_arg[0];
-                dut.x87.gen_x87.control.stack_mem.mem[1]= x87_fpr_arg[1];
-                dut.x87.gen_x87.control.stack_mem.mem[2]= x87_fpr_arg[2];
-                dut.x87.gen_x87.control.stack_mem.mem[3]= x87_fpr_arg[3];
-                dut.x87.gen_x87.control.stack_mem.mem[4]= x87_fpr_arg[4];
-                dut.x87.gen_x87.control.stack_mem.mem[5]= x87_fpr_arg[5];
-                dut.x87.gen_x87.control.stack_mem.mem[6]= x87_fpr_arg[6];
-                dut.x87.gen_x87.control.stack_mem.mem[7]= x87_fpr_arg[7];
+                for (int r = 0; r < 8; r++) dut.x87.gen_x87.control.rmap[r] = 3'(r);
+                dut.x87.gen_x87.control.stack_mem_a[0] = x87_fpr_arg[0];
+                dut.x87.gen_x87.control.stack_mem_a[1] = x87_fpr_arg[1];
+                dut.x87.gen_x87.control.stack_mem_a[2] = x87_fpr_arg[2];
+                dut.x87.gen_x87.control.stack_mem_a[3] = x87_fpr_arg[3];
+                dut.x87.gen_x87.control.stack_mem_a[4] = x87_fpr_arg[4];
+                dut.x87.gen_x87.control.stack_mem_a[5] = x87_fpr_arg[5];
+                dut.x87.gen_x87.control.stack_mem_a[6] = x87_fpr_arg[6];
+                dut.x87.gen_x87.control.stack_mem_a[7] = x87_fpr_arg[7];
+                dut.x87.gen_x87.control.stack_mem_b[0] = x87_fpr_arg[0];
+                dut.x87.gen_x87.control.stack_mem_b[1] = x87_fpr_arg[1];
+                dut.x87.gen_x87.control.stack_mem_b[2] = x87_fpr_arg[2];
+                dut.x87.gen_x87.control.stack_mem_b[3] = x87_fpr_arg[3];
+                dut.x87.gen_x87.control.stack_mem_b[4] = x87_fpr_arg[4];
+                dut.x87.gen_x87.control.stack_mem_b[5] = x87_fpr_arg[5];
+                dut.x87.gen_x87.control.stack_mem_b[6] = x87_fpr_arg[6];
+                dut.x87.gen_x87.control.stack_mem_b[7] = x87_fpr_arg[7];
             end
         end
     endgenerate
@@ -544,8 +555,10 @@ module tb_protected_mode #(
                     longint unsigned checksum [0:3];
                     logic [7:0] pend [int unsigned];
                     begin
-                        int unsigned depth, k, slot;
-                        depth = $size(dut.memory_inst.cache_unit_inst.dcache_inst.storeq_valid);
+                        int unsigned depth, cnt, k, slot;
+                        logic [66:0] sqe;
+                        depth = $size(dut.memory_inst.cache_unit_inst.dcache_inst.storeq_mem);
+                        cnt   = dut.memory_inst.cache_unit_inst.dcache_inst.storeq_count;
                         // Oldest -> newest pending stores not yet committed to mem[]:
                         // 1. In-flight external bus write (completing on this edge or waiting for ready)
                         if (valid && write && !io)
@@ -553,13 +566,12 @@ module tb_protected_mode #(
                                 if (be[b])
                                     pend[{addr, 2'b00} + b] = dout[8*b +: 8];
                         // 2. Store buffer entries in FIFO program order (tail .. head-1)
-                        for (k = 0; k < depth; k++) begin
+                        for (k = 0; k < cnt; k++) begin
                             slot = (dut.memory_inst.cache_unit_inst.dcache_inst.storeq_tail + k) % depth;
-                            if (dut.memory_inst.cache_unit_inst.dcache_inst.storeq_valid[slot])
-                                for (int b = 0; b < 4; b++)
-                                    if (dut.memory_inst.cache_unit_inst.dcache_inst.storeq_be[slot][b])
-                                        pend[{dut.memory_inst.cache_unit_inst.dcache_inst.storeq_addr[slot], 2'b00} + b] =
-                                            dut.memory_inst.cache_unit_inst.dcache_inst.storeq_data[slot][8*b +: 8];
+                            sqe  = dut.memory_inst.cache_unit_inst.dcache_inst.storeq_mem[slot];
+                            for (int b = 0; b < 4; b++)
+                                if (sqe[32 + b])
+                                    pend[{sqe[65:36], 2'b00} + b] = sqe[8*b +: 8];
                         end
                         // 3. W-stage store (accepted on previous clock, enqueuing on this edge)
                         if (dut.memory_inst.cache_unit_inst.dcache_inst.w_valid_r &&

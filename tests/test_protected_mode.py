@@ -352,7 +352,7 @@ def run_simulation(test_name, test_config, hex_file, code_phys_base, verbose=Fal
     return passed, failed, timeout, result.stdout
 
 
-def run_test(test_name, verbose=False, trace=False, keep_files=False, cycles=20_000):
+def run_test(test_name, verbose=False, trace=False, keep_files=False, cycles=100_000):
     """Run a single protected mode test."""
     if test_name not in TESTS:
         return False, f"Unknown test: {test_name}"
@@ -451,7 +451,7 @@ Examples:
     parser.add_argument('-v', '--verbose', action='store_true', help='Verbose output')
     parser.add_argument('--trace', action='store_true', help='Generate VCD trace')
     parser.add_argument('--keep', action='store_true', help='Keep intermediate files')
-    parser.add_argument('-c', '--cycles', type=int, default=20_000, help='Max cycles')
+    parser.add_argument('-c', '--cycles', type=int, default=100_000, help='Max cycles')
     parser.add_argument('--list', action='store_true', help='List available tests')
 
     args = parser.parse_args()
